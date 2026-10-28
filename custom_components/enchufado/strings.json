@@ -27,7 +27,8 @@
       "no_supplies": "No supply points were found for this account."
     },
     "abort": {
-      "cups_not_found": "The selected CUPS was not found in the supply list."
+      "cups_not_found": "The selected CUPS was not found in the supply list.",
+      "already_configured": "An entry for this CUPS already exists."
     }
   },
   "options": {

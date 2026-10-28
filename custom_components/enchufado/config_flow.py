@@ -143,6 +143,10 @@ class EnchufadoConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_ZIP_CODE: supply.get("postal_code") or "",
                 }
             )
+            # The CUPS identifies the supply point: a second entry for the
+            # same one would duplicate every statistic.
+            await self.async_set_unique_id(cups_value)
+            self._abort_if_unique_id_configured()
             return self.async_create_entry(title=cups_value, data=self.data)
 
         return self.async_show_form(step_id="cups", data_schema=cups_schema, errors=errors)

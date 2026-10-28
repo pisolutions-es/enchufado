@@ -27,7 +27,8 @@
       "no_supplies": "No se encontraron suministros para esta cuenta."
     },
     "abort": {
-      "cups_not_found": "El CUPS seleccionado no se encontró en la lista de suministros."
+      "cups_not_found": "El CUPS seleccionado no se encontró en la lista de suministros.",
+      "already_configured": "Ya existe una entrada para este CUPS."
     }
   },
   "options": {
