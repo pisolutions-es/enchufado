@@ -12,6 +12,8 @@ from custom_components.enchufado.const import (
     DOMAIN,
 )
 
+from custom_components.enchufado import config_flow
+
 from fakes import FakeResponse, install_fake_session, patch_clientsession, route
 
 SUPPLIES = {"supplies": [
@@ -229,3 +231,109 @@ async def test_reauth_rejects_a_password_datadis_still_refuses(
     assert result["type"] == "form"
     assert result["errors"] == {"base": "cannot_connect"}
     assert entry.data["datadis_password"] == "old"
+
+
+def _options_entry_data():
+    return {
+        "datadis_user": "old-user",
+        "datadis_password": "old-pass",
+        "authorized_nif": None,
+        CONF_ESIOS_TOKEN: "old-token",
+        CONF_CUPS: "ES0012345678901234567890",
+        CONF_DISTRIBUTOR_CODE: "2",
+        CONF_POINT_TYPE: 1,
+        CONF_POWER_HIGH: 4.6,
+        CONF_POWER_LOW: 4.6,
+        CONF_ZIP_CODE: "28001",
+    }
+
+
+async def _options_entry(hass, mock_datadis):
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    mock_datadis([])
+    entry = MockConfigEntry(domain=DOMAIN, data=_options_entry_data(), version=1)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry
+
+
+async def test_options_flow_rejects_bad_credentials(
+    recorder_mock, hass, monkeypatch, mock_datadis
+):
+    """A rejected login must not overwrite the stored password."""
+    entry = await _options_entry(hass, mock_datadis)
+    calls = []
+
+    async def fake_login(session, username, password):
+        calls.append((username, password))
+        return None
+
+    monkeypatch.setattr(config_flow, "async_login", fake_login)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {"datadis_user": "new-user", "datadis_password": "bad"},
+    )
+
+    assert result["type"] == "form"
+    assert result["errors"] == {"base": "cannot_connect"}
+    assert calls == [("new-user", "bad")]
+    assert entry.options == {}
+    assert entry.data["datadis_password"] == "old-pass"
+
+
+async def test_options_flow_blank_fields_keep_stored_values_without_login(
+    recorder_mock, hass, monkeypatch, mock_datadis
+):
+    entry = await _options_entry(hass, mock_datadis)
+    calls = []
+
+    async def fake_login(session, username, password):
+        calls.append((username, password))
+        return "tok"
+
+    monkeypatch.setattr(config_flow, "async_login", fake_login)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(result["flow_id"], {})
+
+    assert result["type"] == "create_entry"
+    assert calls == []  # nothing changed → no API call
+    await hass.async_block_till_done()
+    assert entry.options["datadis_user"] == "old-user"
+    assert entry.options["datadis_password"] == "old-pass"
+    assert entry.options[CONF_ESIOS_TOKEN] == "old-token"
+    assert entry.options[CONF_CUPS] == "ES0012345678901234567890"
+
+
+async def test_options_flow_token_only_update_skips_datadis_login(
+    recorder_mock, hass, monkeypatch, mock_datadis
+):
+    entry = await _options_entry(hass, mock_datadis)
+    calls = []
+
+    async def fake_login(session, username, password):
+        calls.append((username, password))
+        return "tok"
+
+    monkeypatch.setattr(config_flow, "async_login", fake_login)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_ESIOS_TOKEN: "new-esios-token"}
+    )
+
+    assert result["type"] == "create_entry"
+    assert calls == []
+    await hass.async_block_till_done()
+    assert entry.options[CONF_ESIOS_TOKEN] == "new-esios-token"
+    assert entry.options["datadis_password"] == "old-pass"
+    assert entry.runtime_data.esios_token == "new-esios-token"
+
+
+def test_options_flow_is_registered_on_the_config_flow():
+    flow = config_flow.EnchufadoConfigFlow.async_get_options_flow(None)
+    assert isinstance(flow, config_flow.EnchufadoOptionsFlow)
