@@ -180,7 +180,7 @@ from custom_components.enchufado.datadis import Datadis  # noqa: E402
 from custom_components.enchufado.ree import REE  # noqa: E402
 from custom_components.enchufado.util import madrid_timestamp  # noqa: E402
 
-from fakes import FakeResponse, FakeSession, route  # noqa: E402
+from fakes import FakeResponse, FakeSession, fake_recorder_hass_data, route  # noqa: E402
 
 C_STAT = coord_mod.CONSUMPTION_STATISTIC_ID
 K_STAT = coord_mod.COST_STATISTIC_ID
@@ -216,6 +216,8 @@ class FakeHass:
     def __init__(self, path):
         self.config = types.SimpleNamespace(path=lambda *_a: path)
         self.executor_jobs = []
+        self.external_stats = []
+        self.data = fake_recorder_hass_data(self)
 
     async def async_add_executor_job(self, fn, *args):
         self.executor_jobs.append(fn)
@@ -356,12 +358,12 @@ class TestResumeFromLastStatistic(ResumeTestsBase):
         self.assertEqual(len(c_stats), 24)
         self.assertEqual(len(cost_stats), 24)
         self.assertEqual(
-            c_stats[0].start,
+            c_stats[0]["start"],
             datetime.datetime(2026, 3, 2, 23, 0, tzinfo=datetime.timezone.utc),
         )  # DAY3 00:00 Madrid == 03-02 23:00 UTC
-        self.assertAlmostEqual(c_stats[0].sum, 24.0 + 0.25)
-        self.assertAlmostEqual(c_stats[-1].sum, 24.0 + 24 * 0.25)
-        self.assertAlmostEqual(cost_stats[-1].sum, 5.0)  # new day has no prices → 0 cost
+        self.assertAlmostEqual(c_stats[0]["sum"], 24.0 + 0.25)
+        self.assertAlmostEqual(c_stats[-1]["sum"], 24.0 + 24 * 0.25)
+        self.assertAlmostEqual(cost_stats[-1]["sum"], 5.0)  # new day has no prices → 0 cost
 
     async def test_resume_seeds_from_recorder_totals(self):
         last_ts, last_stat, during = self._resume_fixtures()
@@ -411,9 +413,9 @@ class TestFullRebuildFallback(ResumeTestsBase):
         # Rows must cover the whole cached history with totals from zero.
         c_stats = ctx["c_stats"]
         self.assertEqual(len(c_stats), 72)  # 2 cached days + 1 new day
-        self.assertAlmostEqual(c_stats[0].sum, 0.5)
+        self.assertAlmostEqual(c_stats[0]["sum"], 0.5)
         # 48 cached hours @0.5 + 24 new hours @0.25
-        self.assertAlmostEqual(c_stats[-1].sum, 48 * 0.5 + 24 * 0.25)
+        self.assertAlmostEqual(c_stats[-1]["sum"], 48 * 0.5 + 24 * 0.25)
 
     async def test_empty_last_statistic_rows_rebuild(self):
         """Recorder knows the id but returns an empty row list."""
@@ -503,8 +505,16 @@ def _entry_data():
 
 class OptionsFlowTests(unittest.IsolatedAsyncioTestCase):
     def _flow(self, data=None):
+        # HA >= 2025.12 exposes OptionsFlow.config_entry as a read-only
+        # property resolved from hass + handler; assigning it raises.
         flow = config_flow.EnchufadoOptionsFlow()
-        flow.config_entry = types.SimpleNamespace(data=data if data is not None else _entry_data())
+        entry = types.SimpleNamespace(data=data if data is not None else _entry_data())
+        flow.hass = types.SimpleNamespace(
+            config_entries=types.SimpleNamespace(
+                async_get_known_entry=lambda _entry_id: entry
+            )
+        )
+        flow.handler = "enchufado-test-entry"
         return flow
 
     def setUp(self):

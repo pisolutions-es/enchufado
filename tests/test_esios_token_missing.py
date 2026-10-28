@@ -28,6 +28,13 @@ def _config(token):
 
 
 class _FakeConfig:
+    """hass stand-in: `hass.config.path(...)` is the only attribute used."""
+
+    config = None
+
+    def __init__(self):
+        self.config = self
+
     def path(self, *_args):
         return "/tmp/enchufado-test"
 

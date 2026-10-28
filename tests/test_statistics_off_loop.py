@@ -12,7 +12,10 @@ import pytest
 
 from custom_components.enchufado import coordinator as coord_mod
 from custom_components.enchufado.coordinator import EnchufadoCoordinator
+from custom_components.enchufado.datadis import Datadis
 from custom_components.enchufado.util import madrid_timestamp
+
+from fakes import fake_recorder_hass_data
 
 pytestmark = pytest.mark.timeout(60)
 
@@ -23,6 +26,7 @@ class RecordingHass:
     def __init__(self):
         self.executor_jobs = []
         self.external_stats = []
+        self.data = fake_recorder_hass_data(self)
 
     async def async_add_executor_job(self, fn, *args):
         self.executor_jobs.append(fn)
@@ -67,8 +71,8 @@ def test_create_statistics_is_thread_safe_pure_function():
         ).result()
 
     assert len(direct[0]) == len(threaded[0]) == len(direct[1]) == len(threaded[1])
-    assert [s.sum for s in direct[0]] == [s.sum for s in threaded[0]]
-    assert [s.sum for s in direct[1]] == [s.sum for s in threaded[1]]
+    assert [s["sum"] for s in direct[0]] == [s["sum"] for s in threaded[0]]
+    assert [s["sum"] for s in direct[1]] == [s["sum"] for s in threaded[1]]
 
 
 async def test_import_full_rebuild_runs_in_executor(monkeypatch):
@@ -80,6 +84,9 @@ async def test_import_full_rebuild_runs_in_executor(monkeypatch):
 
     async def fake_get_data(*args, **kwargs):
         return None
+
+    async def fake_datadis(*args, **kwargs):
+        return {}
 
     async def fake_save(hass, file_path, consumptions, prices):
         return None
@@ -100,6 +107,8 @@ async def test_import_full_rebuild_runs_in_executor(monkeypatch):
     monkeypatch.setattr(EnchufadoCoordinator, "get_data", fake_get_data)
     monkeypatch.setattr(EnchufadoCoordinator, "save_energy_data", fake_save)
     monkeypatch.setattr(EnchufadoCoordinator, "get_billing_periods", fake_periods)
+    # No real HTTP: the Datadis client would open a socket (blocked in tests).
+    monkeypatch.setattr(Datadis, "consumptions", staticmethod(fake_datadis))
     monkeypatch.setattr(EnchufadoCoordinator, "calculate_bills", fake_bills)
     monkeypatch.setattr(coord_mod, "async_manage_repairs", fake_repairs)
     monkeypatch.setattr(

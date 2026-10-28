@@ -20,15 +20,30 @@ if _REPO_CC not in list(custom_components.__path__):
 
 
 @pytest.fixture(autouse=True)
-def reset_datadis_module_state():
-    """Module-level session/quota must not leak between tests."""
-    from custom_components.enchufado import datadis
+def reset_client_module_state():
+    """Module-level client state must not leak between tests.
+
+    Every client keeps a shared ``aiohttp.ClientSession`` in a module global.
+    ``install_fake_session`` patches ``aiohttp.ClientSession`` but a session
+    cached by an earlier test would be reused as-is, silently routing later
+    requests through the previous test's fake router (cross-test pollution).
+    The health signals and the quota window leak the same way.
+    """
+    from custom_components.enchufado import cnmc, datadis, ree
 
     datadis._session = None
     datadis._quota_blocked_until = 0.0
+    datadis.Datadis.last_error = None
+    ree._session = None
+    ree.REE.last_error = None
+    cnmc._session = None
     yield
     datadis._session = None
     datadis._quota_blocked_until = 0.0
+    datadis.Datadis.last_error = None
+    ree._session = None
+    ree.REE.last_error = None
+    cnmc._session = None
 
 
 @pytest.fixture(autouse=True)

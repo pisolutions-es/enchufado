@@ -116,3 +116,30 @@ def install_fake_session(monkeypatch, routes: list) -> dict:
     manager = FakeSessionManager(session)
     monkeypatch.setattr(aiohttp, "ClientSession", manager)
     return {"calls": calls, "session": session, "manager": manager, "closed": closed}
+
+
+class FakeRecorderInstance:
+    """Minimal recorder stand-in for HA's statistics helpers.
+
+    ``async_add_external_statistics`` resolves the recorder through
+    ``get_instance(hass)``, which reads ``hass.data[DATA_INSTANCE]``. Without
+    this object the helpers raise AttributeError on a fake hass and every
+    statistics assertion fails for the wrong reason.
+    """
+
+    def __init__(self, hass):
+        self.hass = hass
+
+    async def async_add_executor_job(self, fn, *args):
+        """Delegate to the fake hass so recorder reads stay inline."""
+        return await self.hass.async_add_executor_job(fn, *args)
+
+    def async_import_statistics(self, metadata, statistics, table=None):
+        self.hass.external_stats.append((metadata, list(statistics)))
+
+
+def fake_recorder_hass_data(hass) -> dict:
+    """Return a ``hass.data`` mapping whose recorder instance is a fake."""
+    from homeassistant.helpers.recorder import DATA_INSTANCE
+
+    return {DATA_INSTANCE: FakeRecorderInstance(hass)}

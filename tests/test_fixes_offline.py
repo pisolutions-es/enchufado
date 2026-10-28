@@ -427,8 +427,8 @@ class OffLoopTests(unittest.IsolatedAsyncioTestCase):
             ).result()
         self.assertEqual(len(direct[0]), len(threaded[0]))
         self.assertEqual(len(direct[1]), len(threaded[1]))
-        self.assertEqual([s.sum for s in direct[0]], [s.sum for s in threaded[0]])
-        self.assertEqual([s.sum for s in direct[1]], [s.sum for s in threaded[1]])
+        self.assertEqual([s["sum"] for s in direct[0]], [s["sum"] for s in threaded[0]])
+        self.assertEqual([s["sum"] for s in direct[1]], [s["sum"] for s in threaded[1]])
 
 
 if __name__ == "__main__":
