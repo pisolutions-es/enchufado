@@ -66,6 +66,9 @@ class EnchufadoCoordinator:
     user_files_path: str = ""
     energy_file: str = ""
     billing_periods_file: str = ""
+    # True once enchufado:bill has been published in this process; avoids
+    # re-inserting the whole bill history on every import cycle.
+    bill_stats_published: bool = False
 
     consumption_metadata = StatisticMetaData(
         name=CONSUMPTION_STATISTIC_NAME,
@@ -126,7 +129,7 @@ class EnchufadoCoordinator:
             REE.last_error = "no_token"
             _LOGGER.warning(
                 "No ESIOS API token configured — PVPC prices won't update. "
-                "Remove and re-add the Enchufado integration to set one."
+                "Open the integration's Configure dialog to set one."
             )
         else:
             REE.last_error = None
@@ -604,8 +607,14 @@ class EnchufadoCoordinator:
 
     @staticmethod
     def save_billing_periods(file_path, billing_periods):
-        """Write billing periods to CSV (sync — call via async_add_executor_job)."""
-        with open(file_path, "w") as f:
+        """Write billing periods to CSV atomically (sync — call via executor).
+
+        Same tmp+fsync+replace pattern as _write_energy_file: a power cut
+        mid-write must not truncate the historical bill simulations, which
+        CNMC refuses to recompute for old months.
+        """
+        tmp_path = f"{file_path}.tmp"
+        with open(tmp_path, "w") as f:
             f.write(
                 "start_date,end_date,power_high,power_low,"
                 "total_cost,total_consumption,power_cost,energy_cost,rent_cost,tax_cost\n"
@@ -621,6 +630,9 @@ class EnchufadoCoordinator:
                     f"{p.get('rent_cost', '')},"
                     f"{p.get('tax_cost', '')}\n"
                 )
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, file_path)
 
     @staticmethod
     async def get_billing_periods(hass, consumptions):
@@ -777,11 +789,19 @@ class EnchufadoCoordinator:
             if not isinstance(tc, (int, float)):
                 continue
             cumulative += tc
-            start = datetime.datetime(
-                p["start_date"].year, p["start_date"].month, p["start_date"].day,
-                tzinfo=datetime.UTC,
+            # Midnight in Madrid, not UTC: consumption/cost statistics start
+            # at local midnight, so using UTC shifted the month start by 1-2 h.
+            start = datetime.datetime.fromtimestamp(
+                madrid_timestamp(p["start_date"]), datetime.UTC
             )
             bill_stats.append(StatisticData(start=start, state=tc, sum=cumulative))
 
-        if bill_stats:
+        # Re-inserting the whole history on every cycle is pointless work for
+        # the recorder queue: only publish when a period changed, when the
+        # user forced it, or once after a restart (the statistic may not exist
+        # in a fresh recorder yet).
+        if bill_stats and (
+            changed or force_update or not EnchufadoCoordinator.bill_stats_published
+        ):
             async_add_external_statistics(hass, EnchufadoCoordinator.bill_metadata, bill_stats)
+            EnchufadoCoordinator.bill_stats_published = True
