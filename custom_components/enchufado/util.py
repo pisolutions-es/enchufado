@@ -15,6 +15,20 @@ def madrid_today() -> datetime.date:
     return datetime.datetime.now(MADRID_TZ).date()
 
 
+def mask_cups(cups: str) -> str:
+    """Partially mask a CUPS so logs stay useful without leaking the full ID.
+
+    A CUPS identifies a supply point and is personal data; HA logs are often
+    pasted into public issues, so only the distributor prefix and the last
+    four characters are kept.
+    """
+    if not cups:
+        return "<none>"
+    if len(cups) <= 10:
+        return "***"
+    return f"{cups[:6]}***{cups[-4:]}"
+
+
 def madrid_timestamp(value: datetime.date) -> int:
     """Convert a naive date/datetime representing Europe/Madrid local time to a Unix timestamp.
 

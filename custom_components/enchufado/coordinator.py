@@ -95,7 +95,14 @@ class EnchufadoCoordinator:
         unit_of_measurement=CURRENCY_EURO,
     )
 
-    _SENSITIVE_CONFIG_KEYS = {CONF_DATADIS_USER, CONF_DATADIS_PASSWORD, CONF_AUTHORIZED_NIF, CONF_ESIOS_TOKEN}
+    _SENSITIVE_CONFIG_KEYS = {
+        CONF_DATADIS_USER,
+        CONF_DATADIS_PASSWORD,
+        CONF_AUTHORIZED_NIF,
+        CONF_ESIOS_TOKEN,
+        CONF_CUPS,
+        CONF_ZIP_CODE,
+    }
 
     @staticmethod
     def set_config(config: dict[str, Any], hass: HomeAssistant) -> None:

@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import random
+import re
 import time
 
 import aiohttp
@@ -105,6 +106,16 @@ async def close_session() -> None:
     _session = None
 
 
+def _redact(text: str) -> str:
+    """Strip query strings from URLs embedded in error/exception text.
+
+    aiohttp puts the full request URL in ClientError messages, and Datadis
+    carries the CUPS and the authorized NIF in the query string. Those
+    messages land in HA logs that users paste into public issues.
+    """
+    return re.sub(r"\?[^\s'\"]*", "?<redacted>", str(text))
+
+
 async def _request(token: str, url: str, params: dict) -> tuple:
     """Authenticated GET with timeout, retries and Retry-After support.
 
@@ -170,9 +181,14 @@ async def _request(token: str, url: str, params: dict) -> tuple:
         except Exception as err:
             delay = _retry_delay(attempt, None)
             if delay is None:
-                _LOGGER.error("Datadis request to %s failed: %s", url, err)
+                _LOGGER.error("Datadis request failed: %s: %s", type(err).__name__, _redact(err))
                 return None, None
-            _LOGGER.debug("Datadis request to %s failed (%s), retrying in %.1fs", url, err, delay)
+            _LOGGER.debug(
+                "Datadis request failed (%s: %s), retrying in %.1fs",
+                type(err).__name__,
+                _redact(err),
+                delay,
+            )
             await _sleep(delay)
             attempt += 1
 
@@ -205,14 +221,14 @@ async def async_login(username: str, password: str) -> str | None:
                         await _sleep(delay)
                         attempt += 1
                         continue
-                _LOGGER.error("Datadis login failed (%s): %s", resp.status, text[:200])
+                _LOGGER.error("Datadis login failed (%s): %s", resp.status, _redact(text[:200]))
                 return None
         except asyncio.CancelledError:
             raise
         except Exception as err:
             delay = _retry_delay(attempt, None)
             if delay is None:
-                _LOGGER.error("Datadis login exception: %s", err)
+                _LOGGER.error("Datadis login exception: %s: %s", type(err).__name__, _redact(err))
                 return None
             await _sleep(delay)
             attempt += 1

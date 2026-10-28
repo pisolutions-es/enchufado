@@ -10,7 +10,7 @@ import re
 
 import aiohttp
 
-from .util import MADRID_TZ, madrid_timestamp
+from .util import MADRID_TZ, madrid_timestamp, mask_cups as _mask_cups
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -66,13 +66,12 @@ async def calculate_bill(billing_period: dict, cups: str, consumptions: dict, zi
     billing_period is mutated in place with cost fields on success.
     """
     _LOGGER.debug(
-        "CNMC.calculate_bill: cups=%s periods=%s→%s power=%.1f/%.1f kW zip=%s len=%d",
-        cups,
+        "CNMC.calculate_bill: cups=%s periods=%s→%s power=%.1f/%.1f kW len=%d",
+        _mask_cups(cups),
         billing_period["start_date"],
         billing_period["end_date"],
         billing_period["power_high"],
         billing_period["power_low"],
-        zip_code,
         len(consumptions),
     )
 
