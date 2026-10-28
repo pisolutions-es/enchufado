@@ -345,3 +345,20 @@ async def test_regular_day_is_unchanged(monkeypatch):
     assert len(result) == 24
     base = madrid_timestamp(d)
     assert sorted(result) == [base + i * 3600 for i in range(24)]
+
+
+async def test_dst_spring_forward_23_hour_day(monkeypatch):
+    """29 March 2026 has 23 hours; parsing must yield 23 contiguous hours."""
+    _setup_datadis()
+    times = [f"{h:02d}:00" for h in range(1, 24)]
+    install_fake_session(monkeypatch, [
+        route("GET", r"get-consumption-data",
+              FakeResponse(200, json_data={"timeCurve": _dst_records(times, day="2026/03/29")})),
+    ])
+    d = datetime.date(2026, 3, 29)
+
+    result = await Datadis.consumptions(d, d)
+
+    assert len(result) == 23
+    base = madrid_timestamp(d)
+    assert sorted(result) == [base + i * 3600 for i in range(23)]

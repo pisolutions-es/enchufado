@@ -355,3 +355,34 @@ async def test_config_flow_sets_unique_id_and_refuses_duplicates(recorder_mock, 
     assert duplicate["type"] == "abort"
     assert duplicate["reason"] in ("already_configured", "single_instance_allowed")
     assert len(hass.config_entries.async_entries(DOMAIN)) == 1
+
+
+async def test_options_flow_persists_and_reloads_the_entry(recorder_mock, hass, monkeypatch):
+    """End-to-end C1 regression: the real options flow must reach the coordinator.
+
+    Runs through hass.config_entries.options.async_init, so HA writes the
+    result into entry.options and the update listener reloads the entry — the
+    path that used to leave the old password in place.
+    """
+    await _mock_apis(monkeypatch)
+    entry = MockConfigEntry(domain=DOMAIN, data=_entry_data(), version=1)
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    from custom_components.enchufado.coordinator import EnchufadoCoordinator
+    from custom_components.enchufado.datadis import Datadis
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] == "form"
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {"datadis_password": "brand-new-pass", CONF_ESIOS_TOKEN: "tok-esios"},
+    )
+    assert result["type"] == "create_entry"
+    await hass.async_block_till_done()
+
+    assert entry.options["datadis_password"] == "brand-new-pass"
+    assert EnchufadoCoordinator.datadis_password == "brand-new-pass"
+    assert Datadis.password == "brand-new-pass"
+    assert EnchufadoCoordinator.esios_token == "tok-esios"
