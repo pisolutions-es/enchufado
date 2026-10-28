@@ -384,6 +384,14 @@ class Datadis:
             _LOGGER.error("Datadis not configured — call Datadis.setup() first")
             return {}
 
+        # The daily quota window is not an authentication failure: reporting
+        # "auth" here made Repairs ask for a new password while the stored
+        # credentials were fine.
+        if time.time() < _quota_blocked_until:
+            _LOGGER.debug("Datadis: daily quota window active, skipping consumption fetch")
+            Datadis.last_error = "quota"
+            return {}
+
         if not await Datadis._ensure_token():
             Datadis.last_error = "auth"
             return {}

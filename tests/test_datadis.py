@@ -1,5 +1,6 @@
 """Unit tests for the Datadis client: parsing, login flow, error paths."""
 import datetime
+import time
 
 import pytest
 
@@ -263,3 +264,21 @@ def test_quota_state_corrupt_file_is_ignored(tmp_path, monkeypatch):
     Datadis.load_quota_state()
 
     assert datadis._quota_blocked_until == 0.0
+
+
+async def test_quota_window_reports_quota_not_auth(monkeypatch):
+    """An active quota window must not surface as an auth failure.
+
+    _ensure_token() returns False while the window is open, so consumptions()
+    used to set last_error="auth" and Repairs asked the user to change a
+    perfectly valid password.
+    """
+    _setup_datadis()
+    Datadis._token = None
+    fake = install_fake_session(monkeypatch, [])  # any HTTP call fails the test
+    datadis._quota_blocked_until = time.time() + 3600
+    d = datetime.date(2026, 3, 1)
+
+    assert await Datadis.consumptions(d, d) == {}
+    assert Datadis.last_error == "quota"
+    assert fake["calls"] == []
