@@ -282,3 +282,66 @@ async def test_quota_window_reports_quota_not_auth(monkeypatch):
     assert await Datadis.consumptions(d, d) == {}
     assert Datadis.last_error == "quota"
     assert fake["calls"] == []
+
+
+def _dst_records(times, day="2026/10/25", value="0.5"):
+    return [
+        {"date": day, "time": t, "consumptionKWh": value, "obtainMethod": "Real"}
+        for t in times
+    ]
+
+
+async def test_dst_fall_back_25_hour_day_is_complete(monkeypatch):
+    """25 October 2026 has 25 hours; the "25:00" record must not be dropped.
+
+    strptime rejects hour 24, so that record used to fall into the except and
+    the day stayed one hour short.
+    """
+    _setup_datadis()
+    times = [f"{h:02d}:00" for h in range(1, 26)]
+    install_fake_session(monkeypatch, [
+        route("GET", r"get-consumption-data",
+              FakeResponse(200, json_data={"timeCurve": _dst_records(times)})),
+    ])
+    d = datetime.date(2026, 10, 25)
+
+    result = await Datadis.consumptions(d, d)
+
+    assert len(result) == 25
+    base = madrid_timestamp(d)
+    assert sorted(result) == [base + i * 3600 for i in range(25)]
+
+
+async def test_dst_fall_back_duplicate_hour_is_not_collapsed(monkeypatch):
+    """Distributors that repeat "03:00" must still yield 25 distinct hours."""
+    _setup_datadis()
+    times = [f"{h:02d}:00" for h in range(1, 25)]  # 01:00 … 24:00
+    times.insert(3, "03:00")  # the repeated local hour
+    install_fake_session(monkeypatch, [
+        route("GET", r"get-consumption-data",
+              FakeResponse(200, json_data={"timeCurve": _dst_records(times)})),
+    ])
+    d = datetime.date(2026, 10, 25)
+
+    result = await Datadis.consumptions(d, d)
+
+    assert len(result) == 25
+    base = madrid_timestamp(d)
+    assert sorted(result) == [base + i * 3600 for i in range(25)]
+
+
+async def test_regular_day_is_unchanged(monkeypatch):
+    """The DST logic must not shift an ordinary 24-hour day."""
+    _setup_datadis()
+    times = [f"{h:02d}:00" for h in range(1, 25)]
+    install_fake_session(monkeypatch, [
+        route("GET", r"get-consumption-data",
+              FakeResponse(200, json_data={"timeCurve": _dst_records(times, day="2026/03/01")})),
+    ])
+    d = datetime.date(2026, 3, 1)
+
+    result = await Datadis.consumptions(d, d)
+
+    assert len(result) == 24
+    base = madrid_timestamp(d)
+    assert sorted(result) == [base + i * 3600 for i in range(24)]

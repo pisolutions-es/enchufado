@@ -451,19 +451,35 @@ class Datadis:
             _LOGGER.warning("Datadis consumptions: unexpected payload type %s", type(records).__name__)
             return {}
         result = {}
+        day_offset = 0
+        offset_day = None
         for item in records:
             try:
                 raw_hour = int(item["time"].split(":")[0]) - 1  # "01:00" → hour 0
-                dt = datetime.datetime.strptime(
-                    f"{item['date']} {str(raw_hour).zfill(2)}:00", "%Y/%m/%d %H:%M"
-                )
-                if not (start_date <= dt.date() <= end_date):
+                day_date = datetime.datetime.strptime(item["date"], "%Y/%m/%d").date()
+                # "25:00" exists on the 25-hour DST day; strptime rejects it.
+                if not (start_date <= day_date <= end_date) or not (0 <= raw_hour <= 24):
                     continue
                 value = _as_float(item["consumptionKWh"])
                 if value is None or value < 0:  # kWh can never be negative
                     _LOGGER.debug("Skipping invalid consumption value: %r", item.get("consumptionKWh"))
                     continue
-                ts = madrid_timestamp(dt)
+                # Walk the real timeline from local midnight instead of
+                # building a naive datetime and localizing it with fold=0: on
+                # the last Sunday of October the 02:00 hour happens twice
+                # (CEST then CET) and localizing both collapsed them onto the
+                # same timestamp, silently dropping an hour and leaving a
+                # 2-hour hole that CNMC rejects.
+                if day_date != offset_day:
+                    offset_day = day_date
+                    day_offset = 0
+                ts = madrid_timestamp(day_date) + raw_hour * 3600 + day_offset
+                if ts in result:
+                    # Distributors that repeat "03:00" instead of sending
+                    # "25:00": the second occurrence is one hour later on the
+                    # real timeline, and every later hour shifts with it.
+                    day_offset += 3600
+                    ts += 3600
                 result[ts] = {
                     "value": value,
                     "reading_type": "R" if item.get("obtainMethod") == "Real" else "E",
