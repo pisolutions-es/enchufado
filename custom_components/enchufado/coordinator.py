@@ -206,6 +206,7 @@ class EnchufadoCoordinator:
         # --- Fetch PVPC prices from REE ---
         first_price_date = None
         last_price_date = None
+        prev_price_keys = set(prices.keys())
         if prices:
             first_price_date = datetime.datetime.fromtimestamp(min(prices.keys()), MADRID_TZ).date()
             last_price_date = datetime.datetime.fromtimestamp(max(prices.keys()), MADRID_TZ).date()
@@ -220,6 +221,7 @@ class EnchufadoCoordinator:
                 )
 
         # --- Save and update statistics if data changed ---
+        new_price_keys = set(prices.keys()) - prev_price_keys
         if force_update or len(consumptions) > consumptions_len or len(prices) > prices_len:
             await EnchufadoCoordinator.save_energy_data(
                 hass, EnchufadoCoordinator.energy_file, consumptions, prices
@@ -233,8 +235,18 @@ class EnchufadoCoordinator:
                 # recorder has never seen these statistics; treat it as "no
                 # resume point" instead of KeyErroring below.
                 last_rows = (last_stat or {}).get(CONSUMPTION_STATISTIC_ID)
+                # Prices that arrived late for hours already published with
+                # price 0.0 must be re-priced: the resume path below only adds
+                # rows AFTER the last recorded hour, so those cost rows would
+                # otherwise stay at 0 € forever.
+                backfilled_prices = (
+                    bool(new_price_keys)
+                    and bool(last_rows)
+                    and min(new_price_keys) <= last_rows[0]["start"]
+                )
                 if (
                     force_update
+                    or backfilled_prices
                     or not last_rows
                     or first_consumption_date is None
                     or first_consumption_date
