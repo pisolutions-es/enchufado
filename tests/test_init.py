@@ -131,6 +131,34 @@ async def test_overlapping_import_triggers_are_coalesced(recorder_mock, hass, mo
     assert calls == [False, True]
 
 
+async def test_options_override_entry_data(recorder_mock, hass, monkeypatch):
+    """Credentials saved by the options flow must win over entry.data.
+
+    The options flow writes into entry.options; setup used to read entry.data
+    only, so a re-entered password never reached the Datadis client.
+    """
+    await _mock_apis(monkeypatch)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=_entry_data(),
+        options={"datadis_password": "new-pass", CONF_ESIOS_TOKEN: "tok-esios"},
+        version=1,
+    )
+    entry.add_to_hass(hass)
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    from custom_components.enchufado.coordinator import EnchufadoCoordinator
+    from custom_components.enchufado.datadis import Datadis
+    from custom_components.enchufado.ree import REE
+
+    assert EnchufadoCoordinator.datadis_password == "new-pass"
+    assert Datadis.password == "new-pass"
+    assert EnchufadoCoordinator.esios_token == "tok-esios"
+    assert REE.last_error is None
+
+
 async def test_scheduled_import_sleep_cancelled_on_unload(recorder_mock, hass, monkeypatch):
     """Unloading never lets a pending jittered import import after teardown."""
     await _mock_apis(monkeypatch)

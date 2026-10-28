@@ -22,7 +22,11 @@ PLATFORMS = [Platform.NUMBER]
 
 async def async_setup_entry(hass, entry) -> bool:
     _LOGGER.debug("async_setup_entry: entry_id=%s", entry.entry_id)
-    hass_data = dict(entry.data)
+    # The options flow stores re-entered credentials/token in entry.options,
+    # while the initial config lives in entry.data. Merging both (options win)
+    # is what makes "Configure" take effect: reading entry.data alone silently
+    # kept the old credentials after a reload.
+    hass_data = {**entry.data, **entry.options}
     EnchufadoCoordinator.set_config(hass_data, hass)
 
     await hass.async_add_executor_job(_ensure_data_dir)

@@ -160,7 +160,9 @@ class EnchufadoOptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_init(self, user_input=None):
         errors = {}
-        current = self.config_entry.data
+        # Options override data (the flow saves into entry.options), so the
+        # form must show the effective values, not the stale initial ones.
+        current = {**self.config_entry.data, **self.config_entry.options}
 
         if user_input is not None:
             username = (user_input.get(CONF_DATADIS_USER) or "").strip() or current.get(CONF_DATADIS_USER)

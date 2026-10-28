@@ -508,7 +508,9 @@ class OptionsFlowTests(unittest.IsolatedAsyncioTestCase):
         # HA >= 2025.12 exposes OptionsFlow.config_entry as a read-only
         # property resolved from hass + handler; assigning it raises.
         flow = config_flow.EnchufadoOptionsFlow()
-        entry = types.SimpleNamespace(data=data if data is not None else _entry_data())
+        entry = types.SimpleNamespace(
+            data=data if data is not None else _entry_data(), options={}
+        )
         flow.hass = types.SimpleNamespace(
             config_entries=types.SimpleNamespace(
                 async_get_known_entry=lambda _entry_id: entry
