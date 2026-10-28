@@ -131,3 +131,101 @@ async def test_two_flows_do_not_share_supplies_state(recorder_mock, hass, mock_d
         flow2["flow_id"], user_input={CONF_CUPS: "CUPS-B (E-redes)"},
     )
     assert result["type"] == "create_entry"
+
+
+def _entry_data(password="old"):
+    return {
+        "datadis_user": "u",
+        "datadis_password": password,
+        "authorized_nif": None,
+        CONF_CUPS: "CUPS-A",
+        CONF_DISTRIBUTOR_CODE: "2",
+        CONF_POINT_TYPE: 1,
+        CONF_POWER_HIGH: 4.6,
+        CONF_POWER_LOW: 4.6,
+        CONF_ZIP_CODE: "28001",
+        CONF_ESIOS_TOKEN: "",
+    }
+
+
+async def _loaded_entry(hass, mock_datadis, password="old"):
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    mock_datadis([])
+    entry = MockConfigEntry(domain=DOMAIN, data=_entry_data(password), version=1)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry
+
+
+async def test_reauth_replaces_the_stored_password(recorder_mock, hass, mock_datadis):
+    """A 401 is only fixable by the user: the flow updates the credentials."""
+    from homeassistant.config_entries import ConfigEntryState
+
+    entry = await _loaded_entry(hass, mock_datadis)
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": "reauth", "entry_id": entry.entry_id},
+        data=entry.data,
+    )
+    assert result["type"] == "form"
+    assert result["step_id"] == "reauth_confirm"
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        user_input={"datadis_user": "u", "datadis_password": "new"},
+    )
+    await hass.async_block_till_done()
+
+    assert result["type"] == "abort"
+    assert result["reason"] == "reauth_successful"
+    assert entry.data["datadis_password"] == "new"
+    # Everything else in the entry must survive the reauth.
+    assert entry.data[CONF_CUPS] == "CUPS-A"
+    assert entry.data[CONF_ESIOS_TOKEN] == ""
+    assert entry.state is ConfigEntryState.LOADED
+
+
+async def test_reauth_rejects_a_password_datadis_still_refuses(
+    recorder_mock, hass, monkeypatch
+):
+    """A wrong password must not overwrite the stored one."""
+    calls = {"login": 0}
+
+    def login(**_):
+        calls["login"] += 1
+        if calls["login"] == 1:  # entry setup
+            return FakeResponse(200, text="tok")
+        return FakeResponse(401, text="no")
+
+    fake = install_fake_session(monkeypatch, [
+        route("POST", r"nikola-auth", login),
+        route("GET", r"get-consumption-data", FakeResponse(200, json_data=[])),
+        route("GET", r"api\.esios\.ree\.es",
+              FakeResponse(200, json_data={"indicator": {"values": []}})),
+    ])
+    patch_clientsession(monkeypatch, fake["session"])
+
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    entry = MockConfigEntry(domain=DOMAIN, data=_entry_data(), version=1)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": "reauth", "entry_id": entry.entry_id},
+        data=entry.data,
+    )
+    assert result["step_id"] == "reauth_confirm"
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        user_input={"datadis_user": "u", "datadis_password": "wrong"},
+    )
+    assert result["type"] == "form"
+    assert result["errors"] == {"base": "cannot_connect"}
+    assert entry.data["datadis_password"] == "old"

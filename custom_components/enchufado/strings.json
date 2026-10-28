@@ -20,6 +20,14 @@
         "data": {
           "cups": "CUPS"
         }
+      },
+      "reauth_confirm": {
+        "title": "Reauthenticate with Datadis",
+        "description": "Datadis rejected the stored password for {datadis_user}. Enter the current credentials; the CUPS and the rest of the configuration stay untouched.",
+        "data": {
+          "datadis_user": "Username (NIF/NIE)",
+          "datadis_password": "Password"
+        }
       }
     },
     "error": {
@@ -28,7 +36,8 @@
     },
     "abort": {
       "cups_not_found": "The selected CUPS was not found in the supply list.",
-      "already_configured": "An entry for this CUPS already exists."
+      "already_configured": "An entry for this CUPS already exists.",
+      "reauth_successful": "Reauthentication completed. The integration has been reloaded."
     }
   },
   "options": {
@@ -55,7 +64,7 @@
   "issues": {
     "datadis_auth_failed": {
       "title": "Datadis rejected the stored credentials",
-      "description": "Datadis does not accept the saved username/password (or authorized NIF). Hourly consumption will not update.\n\nGo to Settings → Devices & Services → Enchufado, press the gear icon (**Configure**) and re-enter your datadis.es credentials (no need to delete the integration)."
+      "description": "Datadis does not accept the saved username/password (or authorized NIF). Hourly consumption will not update.\n\nHome Assistant also prompts for the credentials automatically when the API rejects them. To fix it manually, go to Settings → Devices & Services → Enchufado, press the gear icon (**Configure**) and re-enter your datadis.es credentials (no need to delete the integration)."
     },
     "datadis_quota_exhausted": {
       "title": "Datadis daily quota exhausted",

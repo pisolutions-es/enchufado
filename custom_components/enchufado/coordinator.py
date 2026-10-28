@@ -18,7 +18,7 @@ from homeassistant.components.recorder.statistics import (
     statistics_during_period,
 )
 from homeassistant.const import CURRENCY_EURO, UnitOfEnergy
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.util.unit_conversion import EnergyConverter
@@ -367,8 +367,29 @@ class EnchufadoCoordinator:
         # has one, so skipping here never hides a real issue.
         if self.entry is not None:
             await async_manage_repairs(self.hass, self, self.entry)
+            self._start_reauth_if_credentials_rejected()
 
         _LOGGER.debug("import_energy_data() done")
+
+    @callback
+    def _start_reauth_if_credentials_rejected(self) -> None:
+        """Ask the user for new credentials when Datadis answered 401.
+
+        A 401 means the stored password (or the authorized NIF) is no longer
+        accepted, and no retry or repair issue can fix that by itself: only
+        the user can supply a valid password. ``async_start_reauth`` is a
+        callback and Home Assistant deduplicates a flow that is already
+        running, so this is safe on every import cycle; the flag keeps the
+        warning from repeating. The reload after a successful reauth builds
+        a fresh coordinator, which clears the flag.
+        """
+        if self.datadis.last_error != "auth" or self._reauth_started:
+            return
+        self._reauth_started = True
+        _LOGGER.warning(
+            "Datadis rejected the stored credentials — requesting reauthentication"
+        )
+        self.entry.async_start_reauth(self.hass)
 
     @staticmethod
     async def get_data(

@@ -383,3 +383,55 @@ async def test_options_flow_persists_and_reloads_the_entry(recorder_mock, hass, 
     assert coordinator.datadis_password == "brand-new-pass"
     assert coordinator.datadis.password == "brand-new-pass"
     assert coordinator.esios_token == "tok-esios"
+
+
+async def test_a_rejected_password_starts_the_reauth_flow_once(
+    recorder_mock, hass, monkeypatch
+):
+    """A 401 must open the reauth flow, not just a passive repair issue."""
+    await _mock_apis(monkeypatch)
+    entry = MockConfigEntry(domain=DOMAIN, data=_entry_data(), version=1)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    coordinator = entry.runtime_data
+    # What datadis.consumptions() leaves behind after a 401 on the token.
+    coordinator.datadis.last_error = "auth"
+    coordinator._start_reauth_if_credentials_rejected()
+    await hass.async_block_till_done()
+
+    flows = [
+        f for f in hass.config_entries.flow.async_progress()
+        if f["context"].get("source") == "reauth"
+        and f["context"].get("entry_id") == entry.entry_id
+    ]
+    assert len(flows) == 1
+    assert flows[0]["handler"] == DOMAIN
+
+    # The next import cycle must not stack a second flow on top.
+    coordinator._start_reauth_if_credentials_rejected()
+    await hass.async_block_till_done()
+    assert len([
+        f for f in hass.config_entries.flow.async_progress()
+        if f["context"].get("source") == "reauth"
+    ]) == 1
+
+
+async def test_a_healthy_import_does_not_start_reauth(
+    recorder_mock, hass, monkeypatch
+):
+    await _mock_apis(monkeypatch)
+    entry = MockConfigEntry(domain=DOMAIN, data=_entry_data(), version=1)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    coordinator = entry.runtime_data
+    assert coordinator.datadis.last_error is None
+    coordinator._start_reauth_if_credentials_rejected()
+    await hass.async_block_till_done()
+    assert not [
+        f for f in hass.config_entries.flow.async_progress()
+        if f["context"].get("source") == "reauth"
+    ]

@@ -154,6 +154,56 @@ class EnchufadoConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(step_id="cups", data_schema=cups_schema, errors=errors)
 
+    async def async_step_reauth(self, entry_data: Dict[str, Any]):
+        """Entry point when Datadis answered 401 with the stored password.
+
+        Home Assistant starts this flow from ConfigEntry.async_start_reauth,
+        which the coordinator calls when an import cycle ends in "auth".
+        """
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(self, user_input: Optional[Dict[str, Any]] = None):
+        errors = {}
+        entry = self._get_reauth_entry()
+        if user_input is not None:
+            username = user_input[CONF_DATADIS_USER].strip()
+            password = user_input[CONF_DATADIS_PASSWORD]
+            token = await async_login(
+                async_get_clientsession(self.hass), username, password
+            )
+            if token is None:
+                errors["base"] = "cannot_connect"
+            else:
+                # data_updates keeps the rest of the entry untouched (CUPS,
+                # powers, ESIOS token) and the reload rebuilds the coordinator
+                # with the accepted credentials.
+                return self.async_update_reload_and_abort(
+                    entry,
+                    data_updates={
+                        CONF_DATADIS_USER: username,
+                        CONF_DATADIS_PASSWORD: password,
+                    },
+                )
+
+        current = entry.data
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_DATADIS_USER, default=current.get(CONF_DATADIS_USER, "")
+                    ): cv.string,
+                    vol.Required(CONF_DATADIS_PASSWORD): selector(
+                        {"text": {"type": "password"}}
+                    ),
+                }
+            ),
+            errors=errors,
+            description_placeholders={
+                CONF_DATADIS_USER: current.get(CONF_DATADIS_USER, "")
+            },
+        )
+
 
 class EnchufadoOptionsFlow(config_entries.OptionsFlow):
     """Re-enter Datadis credentials / ESIOS token without re-adding the entry.

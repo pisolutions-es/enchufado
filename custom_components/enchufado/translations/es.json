@@ -20,6 +20,14 @@
         "data": {
           "cups": "CUPS"
         }
+      },
+      "reauth_confirm": {
+        "title": "Volver a autenticarse en Datadis",
+        "description": "Datadis ha rechazado la contraseña guardada de {datadis_user}. Introduce las credenciales actuales; el CUPS y el resto de la configuración no se modifican.",
+        "data": {
+          "datadis_user": "Usuario (NIF/NIE)",
+          "datadis_password": "Contraseña"
+        }
       }
     },
     "error": {
@@ -28,7 +36,8 @@
     },
     "abort": {
       "cups_not_found": "El CUPS seleccionado no se encontró en la lista de suministros.",
-      "already_configured": "Ya existe una entrada para este CUPS."
+      "already_configured": "Ya existe una entrada para este CUPS.",
+      "reauth_successful": "Reautenticación completada. La integración se ha recargado."
     }
   },
   "options": {
@@ -55,7 +64,7 @@
   "issues": {
     "datadis_auth_failed": {
       "title": "Datadis rechazó las credenciales",
-      "description": "Datadis no acepta el usuario o la contraseña guardados (o el NIF autorizado). El consumo horario no se actualizará.\n\nVe a Ajustes → Dispositivos y servicios → Enchufado, pulsa en ⚙️ **Configurar** y vuelve a introducir tus credenciales de datadis.es (no hace falta eliminar la integración)."
+      "description": "Datadis no acepta el usuario o la contraseña guardados (o el NIF autorizado). El consumo horario no se actualizará.\n\nHome Assistant también pide las credenciales automáticamente cuando la API las rechaza. Para arreglarlo a mano, ve a Ajustes → Dispositivos y servicios → Enchufado, pulsa en ⚙️ **Configurar** y vuelve a introducir tus credenciales de datadis.es (no hace falta eliminar la integración)."
     },
     "datadis_quota_exhausted": {
       "title": "Cuota diaria de Datadis agotada",
