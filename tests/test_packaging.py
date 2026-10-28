@@ -138,5 +138,5 @@ def test_required_keys_still_present(manifest):
     assert manifest["dependencies"] == ["recorder"]
 
 
-def test_version_is_1_2_0_fork(manifest):
-    assert manifest["version"] == "1.2.0-fork"
+def test_version_is_1_3_0_fork(manifest):
+    assert manifest["version"] == "1.3.0-fork"

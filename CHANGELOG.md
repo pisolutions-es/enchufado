@@ -4,6 +4,102 @@ All notable changes to this fork are documented here. This fork is based on
 [Migux13/enchufado](https://github.com/Migux13/enchufado) (MIT); the v1.x
 releases build on this fork's own [1.0.0-fork](#100-fork--2026-09-17).
 
+## [1.3.0-fork] — 2026-10-28
+
+Full audit of the integration by **Antigravity CLI** (`agy`, model
+`gemini-4-argon-medium`) in read-only plan mode, followed by an implementation
+pass and a structural refactor driven by the same review. 22 commits, suite at
+**155 passed / 0 failed** on Home Assistant 2026.10.4 and Python 3.14.9. No
+entity IDs, statistic IDs or CSV formats changed: existing installations
+upgrade in place.
+
+### Fixed
+
+- **Credentials saved in the options flow were ignored.** The options flow
+  wrote to `entry.options` while `async_setup_entry` only read `entry.data`, so
+  re-entering the Datadis password or adding an ESIOS token from *Configure* had
+  no effect after the reload. Setup now merges `{**entry.data, **entry.options}`.
+- **Blocking `open()` in the event loop.** Loading and persisting the Datadis
+  quota window used synchronous I/O inside the loop (flagged by HA 2026 as
+  blocking I/O); it now runs in the executor and writes atomically
+  (`tmp` + `fsync` + `os.replace`).
+- **An active 429 quota window was reported as an authentication failure**, so
+  Repairs asked users to change a perfectly valid password. `consumptions()`
+  now short-circuits with `last_error = "quota"` and makes no HTTP request.
+- **Late PVPC prices never repaired cost statistics already published at
+  0.00 €.** Price keys are compared before/after each download and a full
+  rebuild is forced when a new price falls in an already-published hour.
+- **CNMC rewrote the billing period date range**, which broke the identity key
+  of `billing_periods.csv` and produced endless duplicate periods.
+- **Personal data leaked into logs**: CUPS, authorized NIF, zip code, user and
+  ESIOS token appeared in DEBUG logs and in aiohttp exception traces (which
+  embed the query string). Sensitive keys are now excluded, CUPS is masked
+  (`ES0021***78AB`) and URLs are redacted before logging.
+- **The last day of the CSV was never validated**, so a partial last day was
+  accepted as complete. The completeness check now also runs on loop exit and
+  accepts 23/24/25-hour days.
+- **The duplicated hour of the October DST change was lost** (25-hour day, or a
+  distributor emitting `"25:00"`). Timestamps are now computed as local
+  midnight plus the hour index on the real timeline.
+- **Race between `reprocess_energy_data` and `import_energy_data`** and loss of
+  `force=True`; reprocess is now rejected while an import runs and forced
+  imports are queued and executed from the done-callback.
+- **No retries on transient ESIOS failures**: `REE.pvpc` now retries 429/5xx/
+  network errors three times with exponential backoff (401/403 are not retried).
+- **`save_billing_periods` was not atomic**; same `tmp` + `fsync` +
+  `os.replace` treatment as the quota state.
+- **`enchufado.current_bill` was not cleaned up on unload**, leaving a ghost
+  state after removing the integration.
+- **Redundant `enchufado:bill` re-insertion on every cycle** and a month start
+  misaligned with the local timezone; the statistic is now published only on
+  change/force/startup and its `start` is Madrid midnight.
+- **Outdated log message** when the ESIOS token is missing (pointed at
+  reinstalling instead of *Configure*).
+- **`number.py` passed `update_before_add=True`** for an entity with no
+  `async_update`.
+
+### Added
+
+- **Redacted diagnostics download** (`diagnostics.py`) using
+  `async_redact_data` for user, password, NIF, token, CUPS, zip code and
+  `unique_id`, plus integration health (last errors, quota window) and
+  CSV size/mtime for support.
+- **Reauthentication flow**: a Datadis 401 now triggers `async_step_reauth`
+  (validates the new password against the API and reloads the entry) instead of
+  only raising a passive repair issue. Strings in `strings.json`, `en.json`
+  and `es.json`.
+- **CUPS as config-entry `unique_id`** with `_abort_if_unique_id_configured()`,
+  preventing duplicate entries for the same supply point.
+- **Per-entry isolation**: one coordinator and one HA-managed
+  `aiohttp` session per config entry, per-entry repair issue IDs
+  (`..._<entry_id>`) and per-entry data directories
+  (`<config>/enchufado/<entry_id>`). Legacy `energy_data.csv`,
+  `billing_periods.csv` and `datadis_quota_state.json` are adopted with
+  `os.replace` on first setup, so the local history is kept without
+  re-downloading.
+
+### Changed
+
+- `EnchufadoCoordinator` is no longer a singleton reconfigured through
+  `set_config`: a new instance is built per setup and published in
+  `entry.runtime_data`. Module-level state in `datadis`, `ree` and `cnmc` is
+  gone; clients receive the session by injection and never close a session they
+  do not own.
+- Services and the 06:30 tracker are registered once per domain and iterate the
+  loaded entries; unloading the last entry removes services, tracker and
+  `enchufado.current_bill`.
+- Old repair issue IDs without an entry suffix are cleaned once at setup.
+
+### Internal
+
+- Test harness repaired for HA 2026.x (`runtime_data`, `StatisticData` as a
+  `TypedDict`, read-only `config_entry` in options flows) and the two legacy
+  offline harnesses (`test_fixes_offline.py`, `test_pass2_offline.py`, 46
+  tests) consolidated onto `pytest-homeassistant-custom-component`: 16 exact
+  duplicates removed, 30 ported 1:1 with their assertions preserved.
+
+[1.3.0-fork]: https://github.com/pisolutions-es/enchufado/releases/tag/v1.3.0-fork
+
 ## [1.2.0-fork] — 2026-10-02
 
 Second fix pass from the REVIEW-CRITICAL-2026-10 audit (the CRITICAL-1 and
