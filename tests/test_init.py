@@ -212,3 +212,146 @@ async def test_scheduled_import_sleep_cancelled_on_unload(recorder_mock, hass, m
     async_fire_time_changed(hass, dt_util.utcnow() + _dt.timedelta(hours=2))
     await hass.async_block_till_done(wait_background_tasks=True)
     assert calls == []  # no import fired from the sleep that spanned the unload
+
+
+async def test_force_import_while_running_is_queued(recorder_mock, hass, monkeypatch):
+    """A forced import requested mid-run must run afterwards, not be dropped."""
+    await _mock_apis(monkeypatch)
+    entry = MockConfigEntry(domain=DOMAIN, data=_entry_data(), version=1)
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    from custom_components.enchufado import coordinator
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def slow_import(hass_, force=False):
+        calls.append(force)
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(coordinator.EnchufadoCoordinator, "import_energy_data", slow_import)
+
+    async def _pump_until(condition, iterations=100):
+        for _ in range(iterations):
+            await asyncio.sleep(0)
+            if condition():
+                return True
+        return False
+
+    hass.async_create_task(
+        hass.services.async_call(DOMAIN, "import_energy_data", blocking=False)
+    )
+    assert await _pump_until(started.is_set)
+
+    hass.async_create_task(
+        hass.services.async_call(DOMAIN, "force_import_energy_data", blocking=False)
+    )
+    assert await _pump_until(
+        lambda: hass.data[DOMAIN][entry.entry_id].get("pending_force") is True
+    )
+    assert calls == [False]
+
+    release.set()
+    await hass.async_block_till_done()
+
+    assert calls == [False, True], "the queued forced import never ran"
+
+
+async def test_reprocess_is_ignored_while_import_runs(recorder_mock, hass, monkeypatch, caplog):
+    """reprocess must not read the CSV while an import is rewriting it."""
+    await _mock_apis(monkeypatch)
+    entry = MockConfigEntry(domain=DOMAIN, data=_entry_data(), version=1)
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    from custom_components.enchufado import coordinator
+
+    reprocessed = []
+
+    async def fake_reprocess(hass_):
+        reprocessed.append(True)
+
+    monkeypatch.setattr(
+        coordinator.EnchufadoCoordinator, "reprocess_energy_data", staticmethod(fake_reprocess)
+    )
+
+    hass.data[DOMAIN][entry.entry_id]["import_running"] = True
+    await hass.services.async_call(DOMAIN, "reprocess_energy_data", blocking=True)
+    await hass.async_block_till_done()
+
+    assert reprocessed == []
+    assert any("reprocess_energy_data ignored" in r.message for r in caplog.records)
+
+
+async def test_unload_removes_the_summary_state(recorder_mock, hass, monkeypatch):
+    """enchufado.current_bill is injected without an entity: unload must remove it."""
+    await _mock_apis(monkeypatch)
+    entry = MockConfigEntry(domain=DOMAIN, data=_entry_data(), version=1)
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    from custom_components.enchufado.const import CURRENT_BILL_STATE
+
+    hass.states.async_set(CURRENT_BILL_STATE, "12.34 €", {"friendly_name": "Factura actual"})
+    assert hass.states.get(CURRENT_BILL_STATE) is not None
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert hass.states.get(CURRENT_BILL_STATE) is None
+
+
+async def test_config_flow_sets_unique_id_and_refuses_duplicates(recorder_mock, hass, monkeypatch):
+    """The CUPS is the unique id: a second entry for the same supply aborts."""
+    install_fake_session(monkeypatch, [
+        route("POST", r"nikola-auth", FakeResponse(200, text="tok")),
+        route("GET", r"get-supplies", FakeResponse(200, json_data=[{
+            "cups": "CUPS-A",
+            "pointType": 1,
+            "distributorCode": "2",
+            "postalCode": "28001",
+            "address": "Calle Falsa 1",
+        }])),
+        route("GET", r"get-contract-detail", FakeResponse(200, json_data={
+            "contractedPowerkW": [4.6, 4.6],
+        })),
+        route("GET", r"get-consumption-data", FakeResponse(200, json_data=[])),
+        route("GET", r"api\.esios\.ree\.es",
+              FakeResponse(200, json_data={"indicator": {"values": []}})),
+    ])
+
+    async def _run_flow():
+        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+        if result["type"] == "abort":
+            # single_config_entry makes HA refuse a second flow up front.
+            return result
+        assert result["type"] == "form"
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {"datadis_user": "u", "datadis_password": "p", "esios_token": "tok"},
+        )
+        assert result["step_id"] == "cups"
+        return await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_CUPS: "CUPS-A (E-distribución)"}
+        )
+
+    result = await _run_flow()
+    assert result["type"] == "create_entry"
+    await hass.async_block_till_done()
+
+    entries = hass.config_entries.async_entries(DOMAIN)
+    assert entries[0].unique_id == "CUPS-A"
+
+    duplicate = await _run_flow()
+    # manifest.json declares single_config_entry, so HA aborts the second
+    # flow up front; the unique_id check covers the case where that flag is
+    # ever dropped (or a CUPS is re-added after deleting the entry).
+    assert duplicate["type"] == "abort"
+    assert duplicate["reason"] in ("already_configured", "single_instance_allowed")
+    assert len(hass.config_entries.async_entries(DOMAIN)) == 1
