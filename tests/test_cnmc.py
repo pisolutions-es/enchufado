@@ -108,7 +108,13 @@ async def test_upload_network_error_swallowed(monkeypatch):
     assert "total_cost" not in result  # no crash, no cost
 
 
-async def test_bill_dates_from_daily_consumo(monkeypatch):
+async def test_bill_dates_are_not_taken_from_daily_consumo(monkeypatch):
+    """graficaConsumoDiario must not rewrite the period's own date range.
+
+    Those dates are the key used to match the month in billing_periods.csv;
+    overwriting them (CNMC starts the chart on the previous day) made the
+    canonical period unreachable and the same month get re-priced each cycle.
+    """
     period = _period(days=2)
     bill = {
         "graficoGastoTotalActual": {
@@ -124,5 +130,6 @@ async def test_bill_dates_from_daily_consumo(monkeypatch):
         route("GET", r"ofertas/pvpc", FakeResponse(200, json_data=bill)),
     ])
     result, _ = await calculate_bill(period, "CUPS", _consumptions(hours=48), "28001")
-    assert result["start_date"] == datetime.date(2025, 12, 31)
-    assert result["end_date"] == datetime.date(2026, 2, 1)
+    assert result["start_date"] == datetime.date(2026, 1, 1)
+    assert result["end_date"] == datetime.date(2026, 1, 2)
+    assert result["total_cost"] == 10.0

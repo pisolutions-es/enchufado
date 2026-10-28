@@ -165,14 +165,13 @@ async def calculate_bill(billing_period: dict, cups: str, consumptions: dict, zi
         gasto = bill.get("graficoGastoTotalActual") if isinstance(bill, dict) else None
         if gasto:
             try:
-                consumo_diario = bill.get("graficaConsumoDiario", {}).get("consumosDiarios", [])
-                if consumo_diario:
-                    billing_period["start_date"] = datetime.datetime.strptime(
-                        consumo_diario[0]["fecha"], "%d/%m/%Y"
-                    ).date()
-                    billing_period["end_date"] = datetime.datetime.strptime(
-                        consumo_diario[-1]["fecha"], "%d/%m/%Y"
-                    ).date()
+                # Do NOT overwrite start_date/end_date from
+                # graficaConsumoDiario: those dates are the primary key of the
+                # monthly period in billing_periods.csv and are matched against
+                # generate_monthly_periods(). CNMC reports the previous day as
+                # the first consumption day (the query itself asks for
+                # start_date - 1 day), so mutating them made get_billing_periods
+                # miss the canonical key and re-price the same month forever.
                 total = float(gasto["importeTotal"])
                 billing_period["total_cost"] = total
                 billing_period["power_cost"] = float(gasto["importePotencia"])
