@@ -11,7 +11,9 @@ _LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
-    async_add_entities([EnchufadoBillsNumber(entry)], True)
+    # No async_update: the value comes from the restored state, so
+    # update_before_add would just add a pointless refresh on setup.
+    async_add_entities([EnchufadoBillsNumber(entry)])
 
 
 class EnchufadoBillsNumber(NumberEntity, RestoreEntity):
