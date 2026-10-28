@@ -25,9 +25,6 @@ from .const import (
     DOMAIN,
     ENERGY_FILENAME,
 )
-from .coordinator import EnchufadoCoordinator
-from .datadis import Datadis, quota_blocked_until
-from .ree import REE
 from .util import MADRID_TZ
 
 TO_REDACT = {
@@ -63,9 +60,11 @@ async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> dict[str, Any]:
     """Return diagnostics for a config entry."""
+    coordinator = entry.runtime_data
     files = await hass.async_add_executor_job(
-        _file_stats, EnchufadoCoordinator.user_files_path or hass.config.path(DOMAIN)
+        _file_stats, coordinator.user_files_path or hass.config.path(DOMAIN)
     )
+    blocked_until = coordinator.datadis.quota_blocked_until()
 
     return {
         "entry": {
@@ -76,13 +75,13 @@ async def async_get_config_entry_diagnostics(
         },
         "health": {
             # None = healthy; "auth"/"network"/"quota"/"no_token" otherwise.
-            "datadis_last_error": Datadis.last_error,
-            "ree_last_error": REE.last_error,
+            "datadis_last_error": coordinator.datadis.last_error,
+            "ree_last_error": coordinator.ree.last_error,
             "quota_blocked_until": (
                 datetime.datetime.fromtimestamp(
-                    quota_blocked_until(), MADRID_TZ
+                    blocked_until, MADRID_TZ
                 ).isoformat()
-                if quota_blocked_until() > 0
+                if blocked_until > 0
                 else None
             ),
         },

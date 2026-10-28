@@ -1,5 +1,6 @@
 """Regression tests: no duplicate fetches per cycle, no needless state writes."""
 import datetime
+import types
 
 import pytest
 
@@ -7,6 +8,8 @@ from custom_components.enchufado import coordinator as coord_mod
 from custom_components.enchufado.coordinator import EnchufadoCoordinator as C
 from custom_components.enchufado.const import CURRENT_BILL_STATE
 from custom_components.enchufado.util import madrid_timestamp, madrid_today
+
+from fakes import FakeSession, use_data_path
 
 pytestmark = pytest.mark.timeout(60)
 
@@ -49,19 +52,27 @@ class HassStub:
 
 
 def _configure(tmp_path):
-    C.user_files_path = str(tmp_path)
-    C.energy_file = str(tmp_path / "energy_data.csv")
-    C.billing_periods_file = str(tmp_path / "billing_periods.csv")
-    C.power_high = 4.6
-    C.power_low = 4.6
-    C.esios_token = None
-    C.cups = "CUPS"
-    C.zip_code = "28001"
+    hass = HassStub(tmp_path)
+    config = {
+        "datadis_user": "u",
+        "datadis_password": "p",
+        "cups": "CUPS",
+        "distributor_code": "2",
+        "point_type": 1,
+        "power_high": 4.6,
+        "power_low": 4.6,
+        "zip_code": "28001",
+        "esios_token": None,
+    }
+    entry = types.SimpleNamespace(entry_id="test_entry")
+    coord = C(hass, entry, config, session=FakeSession([], []))
+    use_data_path(coord, tmp_path)
+    return hass, coord
 
 
 async def test_import_skips_datadis_and_writes_when_up_to_date(tmp_path, monkeypatch):
     """A cycle over fully cached data must not hit Datadis nor rewrite files."""
-    _configure(tmp_path)
+    hass, coord = _configure(tmp_path)
     end = madrid_today() - datetime.timedelta(days=2)
     start = end - datetime.timedelta(days=40)
 
@@ -81,7 +92,7 @@ async def test_import_skips_datadis_and_writes_when_up_to_date(tmp_path, monkeyp
         stats_inserts.append("datadis")  # must never happen
         return {}
 
-    async def stub_bill(period, *a, **k):
+    async def stub_bill(_session, period, *a, **k):
         period["total_cost"] = 10.0
         return period, None
 
@@ -92,13 +103,14 @@ async def test_import_skips_datadis_and_writes_when_up_to_date(tmp_path, monkeyp
         saved["count"] += 1
         return real_save(*args)
 
-    monkeypatch.setattr(coord_mod.Datadis, "consumptions", no_datadis)
+    monkeypatch.setattr(coord.datadis, "consumptions", no_datadis)
     monkeypatch.setattr(coord_mod, "calculate_bill", stub_bill)
     monkeypatch.setattr(C, "_write_energy_file", counting_save)
     monkeypatch.setattr(
         coord_mod, "async_add_external_statistics",
         lambda hass, metadata, stats: stats_inserts.append((metadata["statistic_id"], len(stats))),
     )
+    monkeypatch.setattr(coord_mod, "async_manage_repairs", lambda *a, **k: __import__("asyncio").sleep(0))
 
     class RegistryStub:
         @staticmethod
@@ -107,8 +119,7 @@ async def test_import_skips_datadis_and_writes_when_up_to_date(tmp_path, monkeyp
 
     monkeypatch.setattr(coord_mod.er, "async_get", lambda hass: RegistryStub())
 
-    hass = HassStub(tmp_path)
-    await C.import_energy_data(hass)
+    await coord.import_energy_data()
 
     assert "datadis" not in stats_inserts  # already up to date → no Datadis request
     assert saved["count"] == 0  # nothing changed → energy file untouched
@@ -120,7 +131,7 @@ async def test_import_skips_datadis_and_writes_when_up_to_date(tmp_path, monkeyp
 
 
 async def test_calculate_bills_skips_state_write_when_unchanged(tmp_path, monkeypatch):
-    _configure(tmp_path)
+    hass, coord = _configure(tmp_path)
     today = madrid_today()
     period = {
         "start_date": today.replace(day=1) - datetime.timedelta(days=1),
@@ -148,17 +159,16 @@ async def test_calculate_bills_skips_state_write_when_unchanged(tmp_path, monkey
 
     monkeypatch.setattr(coord_mod.er, "async_get", lambda hass: RegistryStub())
     monkeypatch.setattr(coord_mod, "async_add_external_statistics", lambda *a, **k: None)
-    hass = HassStub(tmp_path)
 
-    await C.calculate_bills(hass, [dict(period)], consumptions)
+    await coord.calculate_bills([dict(period)], consumptions)
     assert hass.states.set_count == 1
     published = hass.states.get(CURRENT_BILL_STATE)
     assert published is not None and published.state == "42.00 €"
 
-    await C.calculate_bills(hass, [dict(period)], consumptions)
+    await coord.calculate_bills([dict(period)], consumptions)
     assert hass.states.set_count == 1  # unchanged → no second write
 
-    await C.calculate_bills(hass, [dict(period, total_cost=43.5)], consumptions)
+    await coord.calculate_bills([dict(period, total_cost=43.5)], consumptions)
     assert hass.states.set_count == 2  # changed → written again
 
 

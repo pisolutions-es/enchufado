@@ -6,10 +6,10 @@ Statistics handling and data persistence derived from pvpc_energy by yinyang17
 import datetime
 import logging
 import os
-from functools import partial
 from os.path import exists
 from typing import Any, Awaitable, Callable
 
+import aiohttp
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.models import StatisticData, StatisticMeanType, StatisticMetaData
 from homeassistant.components.recorder.statistics import (
@@ -19,9 +19,9 @@ from homeassistant.components.recorder.statistics import (
 )
 from homeassistant.const import CURRENCY_EURO, UnitOfEnergy
 from homeassistant.core import HomeAssistant
-from homeassistant.util.unit_conversion import EnergyConverter
-
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from homeassistant.util.unit_conversion import EnergyConverter
 
 from .cnmc import calculate_bill
 from .const import (
@@ -53,23 +53,27 @@ from .util import MADRID_TZ, madrid_timestamp, madrid_today
 
 _LOGGER = logging.getLogger(__name__)
 
+_CLIENT_TIMEOUT = aiohttp.ClientTimeout(total=60, connect=15)
+
+_QUOTA_STATE_FILENAME = "datadis_quota_state.json"
+
+
+def data_dir_for_entry(hass: HomeAssistant, entry) -> str:
+    """Return the data directory owned by this config entry.
+
+    Before the per-entry refactor every entry shared ``<config>/enchufado``,
+    so two supply points wrote the same CSV and the same quota window. Each
+    entry now gets its own subdirectory; ``__init__.async_setup_entry`` moves
+    the legacy files into it once (see ``_prepare_data_dir``). Tests build
+    coordinators without an entry and keep using the legacy path.
+    """
+    base = hass.config.path(DOMAIN)
+    if entry is None:
+        return base
+    return os.path.join(base, entry.entry_id)
+
 
 class EnchufadoCoordinator:
-    datadis_user: str | None = None
-    datadis_password: str | None = None
-    cups: str | None = None
-    authorized_nif: str | None = None
-    power_high: float = 4.6
-    power_low: float = 4.6
-    zip_code: str = ""
-    esios_token: str | None = None
-    user_files_path: str = ""
-    energy_file: str = ""
-    billing_periods_file: str = ""
-    # True once enchufado:bill has been published in this process; avoids
-    # re-inserting the whole bill history on every import cycle.
-    bill_stats_published: bool = False
-
     consumption_metadata = StatisticMetaData(
         name=CONSUMPTION_STATISTIC_NAME,
         mean_type=StatisticMeanType.NONE,
@@ -98,84 +102,113 @@ class EnchufadoCoordinator:
         unit_of_measurement=CURRENCY_EURO,
     )
 
-    _SENSITIVE_CONFIG_KEYS = {
+    _SENSITIVE_CONFIG_KEYS = frozenset({
         CONF_DATADIS_USER,
         CONF_DATADIS_PASSWORD,
         CONF_AUTHORIZED_NIF,
         CONF_ESIOS_TOKEN,
         CONF_CUPS,
         CONF_ZIP_CODE,
-    }
+    })
 
-    @staticmethod
-    def set_config(config: dict[str, Any], hass: HomeAssistant) -> None:
-        """Apply config-entry data and (re)initialize the Datadis client."""
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: Any,
+        config: dict[str, Any],
+        session: aiohttp.ClientSession | None = None,
+    ) -> None:
+        """Apply config-entry data and initialize the Datadis and REE clients."""
         _LOGGER.debug(
-            "set_config: %s",
+            "coordinator init: %s",
             {k: v for k, v in config.items() if k not in EnchufadoCoordinator._SENSITIVE_CONFIG_KEYS},
         )
-        EnchufadoCoordinator.datadis_user = config[CONF_DATADIS_USER]
-        EnchufadoCoordinator.datadis_password = config[CONF_DATADIS_PASSWORD]
-        EnchufadoCoordinator.cups = config[CONF_CUPS]
-        EnchufadoCoordinator.authorized_nif = config.get(CONF_AUTHORIZED_NIF)
-        EnchufadoCoordinator.power_high = config.get(CONF_POWER_HIGH, 4.6)
-        EnchufadoCoordinator.power_low = config.get(CONF_POWER_LOW, 4.6)
-        EnchufadoCoordinator.zip_code = config.get(CONF_ZIP_CODE, "")
-        EnchufadoCoordinator.esios_token = config.get(CONF_ESIOS_TOKEN)
-        if not EnchufadoCoordinator.esios_token:
+        self.hass = hass
+        self.entry = entry
+        self.config = config
+        self.datadis_user: str | None = config.get(CONF_DATADIS_USER)
+        self.datadis_password: str | None = config.get(CONF_DATADIS_PASSWORD)
+        self.cups: str | None = config.get(CONF_CUPS)
+        self.authorized_nif: str | None = config.get(CONF_AUTHORIZED_NIF)
+        self.power_high: float = config.get(CONF_POWER_HIGH, 4.6)
+        self.power_low: float = config.get(CONF_POWER_LOW, 4.6)
+        self.zip_code: str = config.get(CONF_ZIP_CODE, "")
+        self.esios_token: str | None = config.get(CONF_ESIOS_TOKEN)
+
+        self.user_files_path: str = data_dir_for_entry(hass, entry)
+        self.energy_file: str = f"{self.user_files_path}/{ENERGY_FILENAME}"
+        self.billing_periods_file: str = f"{self.user_files_path}/{BILLING_PERIODS_FILENAME}"
+        # True once enchufado:bill has been published in this process; avoids
+        # re-inserting the whole bill history on every import cycle.
+        self.bill_stats_published: bool = False
+        self.import_running: bool = False
+        self.pending_force: bool = False
+        self._reauth_started: bool = False
+        self._shutdown: bool = False
+
+        self.session: aiohttp.ClientSession = (
+            session
+            if session is not None
+            else async_create_clientsession(
+                hass,
+                timeout=_CLIENT_TIMEOUT,
+                cookie_jar=aiohttp.CookieJar(unsafe=True),
+            )
+        )
+        self.datadis = Datadis(
+            hass,
+            self.user_files_path,
+            username=self.datadis_user,
+            password=self.datadis_password,
+            cups=self.cups,
+            distributor_code=config[CONF_DISTRIBUTOR_CODE],
+            point_type=config[CONF_POINT_TYPE],
+            authorized_nif=self.authorized_nif,
+            session=self.session,
+        )
+        self.ree = REE(hass, token=self.esios_token, session=self.session)
+        if not self.esios_token:
             # Health signal for the Repairs UI (esios_token_missing): without
             # it the issue could never appear, since the REE client is only
             # invoked when a token exists and only sets "auth"/"network".
-            REE.last_error = "no_token"
+            self.ree.last_error = "no_token"
             _LOGGER.warning(
                 "No ESIOS API token configured — PVPC prices won't update. "
                 "Open the integration's Configure dialog to set one."
             )
         else:
-            REE.last_error = None
+            self.ree.last_error = None
 
-        EnchufadoCoordinator.user_files_path = hass.config.path(DOMAIN)
-        Datadis.user_files_path = EnchufadoCoordinator.user_files_path
-        EnchufadoCoordinator.energy_file = f"{EnchufadoCoordinator.user_files_path}/{ENERGY_FILENAME}"
-        EnchufadoCoordinator.billing_periods_file = (
-            f"{EnchufadoCoordinator.user_files_path}/{BILLING_PERIODS_FILENAME}"
-        )
+    async def async_shutdown(self) -> None:
+        """Close the shared client session on entry unload."""
+        self._shutdown = True
+        if self.session is not None and not getattr(self.session, "closed", False):
+            await self.session.close()
 
-        Datadis.setup(
-            username=config[CONF_DATADIS_USER],
-            password=config[CONF_DATADIS_PASSWORD],
-            cups=config[CONF_CUPS],
-            distributor_code=config[CONF_DISTRIBUTOR_CODE],
-            point_type=config[CONF_POINT_TYPE],
-            authorized_nif=config.get(CONF_AUTHORIZED_NIF),
-        )
-
-    @staticmethod
-    async def reprocess_energy_data(hass: HomeAssistant) -> None:
+    async def reprocess_energy_data(self) -> None:
         """Rebuild consumption/cost statistics from the locally stored data."""
         _LOGGER.debug("reprocess_energy_data()")
-        consumptions, prices = await EnchufadoCoordinator.load_energy_data(
-            hass, EnchufadoCoordinator.energy_file
+        consumptions, prices = await self.load_energy_data(
+            self.hass, self.energy_file
         )
         if consumptions:
             # CPU-bound (~17k iterations for 2 years of hourly data): keep it
             # off the event loop, like all the other file/recorder work.
-            c_stats, cost_stats = await hass.async_add_executor_job(
-                EnchufadoCoordinator.create_statistics, 0, consumptions, prices, 0, 0
+            c_stats, cost_stats = await self.hass.async_add_executor_job(
+                self.create_statistics, 0, consumptions, prices, 0, 0
             )
-            async_add_external_statistics(hass, EnchufadoCoordinator.consumption_metadata, c_stats)
-            async_add_external_statistics(hass, EnchufadoCoordinator.cost_metadata, cost_stats)
+            async_add_external_statistics(self.hass, self.consumption_metadata, c_stats)
+            async_add_external_statistics(self.hass, self.cost_metadata, cost_stats)
 
-    @staticmethod
-    async def import_energy_data(hass: HomeAssistant, force_update: bool = False) -> None:
+    async def import_energy_data(self, force_update: bool = False) -> None:
         """Pull missing consumption (Datadis) and prices (REE), refresh stats and bills.
 
         With force_update=True the full ~2-year window is refetched and
         statistics are rebuilt from scratch.
         """
         _LOGGER.debug("import_energy_data(force_update=%s)", force_update)
-        energy_file_exists = await hass.async_add_executor_job(exists, EnchufadoCoordinator.energy_file)
-        _LOGGER.debug("energy_data path: %s (exists=%s)", EnchufadoCoordinator.energy_file, energy_file_exists)
+        energy_file_exists = await self.hass.async_add_executor_job(exists, self.energy_file)
+        _LOGGER.debug("energy_data path: %s (exists=%s)", self.energy_file, energy_file_exists)
 
         # Datadis rejects months whose 1st day exceeds the 2-year window.
         # Advancing by 1 month keeps us safely within the limit.
@@ -186,8 +219,8 @@ class EnchufadoCoordinator:
             start_date = datetime.date(_today.year - 2, _today.month + 1, 1)
         end_date = madrid_today() - datetime.timedelta(days=2)
 
-        consumptions, prices = await EnchufadoCoordinator.load_energy_data(
-            hass, EnchufadoCoordinator.energy_file, start_date
+        consumptions, prices = await self.load_energy_data(
+            self.hass, self.energy_file, start_date
         )
         consumptions_len = len(consumptions)
         prices_len = len(prices)
@@ -209,7 +242,7 @@ class EnchufadoCoordinator:
         if force_update or datadis_start is not None:
             fetch_from = start_date if force_update else (datadis_start or start_date)
             _LOGGER.info("Fetching Datadis consumption: %s → %s", fetch_from, end_date)
-            new_consumptions = await Datadis.consumptions(fetch_from, end_date)
+            new_consumptions = await self.datadis.consumptions(fetch_from, end_date)
             if new_consumptions:
                 consumptions.update(new_consumptions)
 
@@ -221,25 +254,24 @@ class EnchufadoCoordinator:
             first_price_date = datetime.datetime.fromtimestamp(min(prices.keys()), MADRID_TZ).date()
             last_price_date = datetime.datetime.fromtimestamp(max(prices.keys()), MADRID_TZ).date()
 
-        if EnchufadoCoordinator.esios_token:
-            ree_pvpc = partial(REE.pvpc, token=EnchufadoCoordinator.esios_token)
+        if self.esios_token:
             if force_update or first_price_date is None or first_price_date > start_date:
-                await EnchufadoCoordinator.get_data(ree_pvpc, start_date, end_date, prices, 28, force_update)
+                await self.get_data(self.ree.pvpc, start_date, end_date, prices, 28, force_update)
             elif end_date > last_price_date:
-                await EnchufadoCoordinator.get_data(
-                    ree_pvpc, last_price_date + datetime.timedelta(days=1), end_date, prices, 28
+                await self.get_data(
+                    self.ree.pvpc, last_price_date + datetime.timedelta(days=1), end_date, prices, 28
                 )
 
         # --- Save and update statistics if data changed ---
         new_price_keys = set(prices.keys()) - prev_price_keys
         if force_update or len(consumptions) > consumptions_len or len(prices) > prices_len:
-            await EnchufadoCoordinator.save_energy_data(
-                hass, EnchufadoCoordinator.energy_file, consumptions, prices
+            await self.save_energy_data(
+                self.hass, self.energy_file, consumptions, prices
             )
 
             if consumptions:
-                last_stat = await get_instance(hass).async_add_executor_job(
-                    get_last_statistics, hass, 1, CONSUMPTION_STATISTIC_ID, True, set()
+                last_stat = await get_instance(self.hass).async_add_executor_job(
+                    get_last_statistics, self.hass, 1, CONSUMPTION_STATISTIC_ID, True, set()
                 )
                 # get_last_statistics returns {} (or omits the id) when the
                 # recorder has never seen these statistics; treat it as "no
@@ -266,8 +298,8 @@ class EnchufadoCoordinator:
                 ):
                     # CPU-bound (~17k iterations for 2 years of hourly data):
                     # keep it off the event loop, like the file I/O above.
-                    c_stats, cost_stats = await hass.async_add_executor_job(
-                        EnchufadoCoordinator.create_statistics,
+                    c_stats, cost_stats = await self.hass.async_add_executor_job(
+                        self.create_statistics,
                         0,
                         consumptions,
                         prices,
@@ -276,9 +308,9 @@ class EnchufadoCoordinator:
                     )
                 else:
                     start = datetime.datetime.fromtimestamp(last_rows[0]["start"], datetime.UTC)
-                    stats = await get_instance(hass).async_add_executor_job(
+                    stats = await get_instance(self.hass).async_add_executor_job(
                         statistics_during_period,
-                        hass,
+                        self.hass,
                         start,
                         None,
                         {CONSUMPTION_STATISTIC_ID, COST_STATISTIC_ID},
@@ -297,8 +329,8 @@ class EnchufadoCoordinator:
                             "Recorder returned no statistics for %s — rebuilding the full history",
                             COST_STATISTIC_ID,
                         )
-                        c_stats, cost_stats = await hass.async_add_executor_job(
-                            EnchufadoCoordinator.create_statistics,
+                        c_stats, cost_stats = await self.hass.async_add_executor_job(
+                            self.create_statistics,
                             0,
                             consumptions,
                             prices,
@@ -309,8 +341,8 @@ class EnchufadoCoordinator:
                         total_consumption = consumption_rows[0]["sum"]
                         total_cost = cost_rows[0]["sum"]
                         last_ts = cost_rows[0]["start"]
-                        c_stats, cost_stats = await hass.async_add_executor_job(
-                            EnchufadoCoordinator.create_statistics,
+                        c_stats, cost_stats = await self.hass.async_add_executor_job(
+                            self.create_statistics,
                             last_ts,
                             consumptions,
                             prices,
@@ -323,15 +355,18 @@ class EnchufadoCoordinator:
                     len(c_stats),
                     len(cost_stats),
                 )
-                async_add_external_statistics(hass, EnchufadoCoordinator.consumption_metadata, c_stats)
-                async_add_external_statistics(hass, EnchufadoCoordinator.cost_metadata, cost_stats)
+                async_add_external_statistics(self.hass, self.consumption_metadata, c_stats)
+                async_add_external_statistics(self.hass, self.cost_metadata, cost_stats)
 
         # --- Billing simulation via CNMC ---
-        billing_periods = await EnchufadoCoordinator.get_billing_periods(hass, consumptions)
-        await EnchufadoCoordinator.calculate_bills(hass, billing_periods, consumptions, force_update)
+        billing_periods = await self.get_billing_periods(consumptions)
+        await self.calculate_bills(billing_periods, consumptions, force_update)
 
         # --- Repairs UI reflects the upstream health after this cycle ---
-        await async_manage_repairs(hass)
+        # Tests build coordinators without a config entry; production always
+        # has one, so skipping here never hides a real issue.
+        if self.entry is not None:
+            await async_manage_repairs(self.hass, self, self.entry)
 
         _LOGGER.debug("import_energy_data() done")
 
@@ -634,11 +669,10 @@ class EnchufadoCoordinator:
             os.fsync(f.fileno())
         os.replace(tmp_path, file_path)
 
-    @staticmethod
-    async def get_billing_periods(hass, consumptions):
+    async def get_billing_periods(self, consumptions):
         """Load existing periods from CSV and extend with any new calendar months."""
-        existing = await hass.async_add_executor_job(
-            EnchufadoCoordinator.load_billing_periods, EnchufadoCoordinator.billing_periods_file
+        existing = await self.hass.async_add_executor_job(
+            self.load_billing_periods, self.billing_periods_file
         )
         if not consumptions:
             return existing
@@ -648,11 +682,11 @@ class EnchufadoCoordinator:
         end_date = datetime.datetime.fromtimestamp(max(consumptions.keys()), MADRID_TZ).date()
         today = madrid_today()
 
-        for p in EnchufadoCoordinator.generate_monthly_periods(
+        for p in self.generate_monthly_periods(
             start_date,
             end_date,
-            EnchufadoCoordinator.power_high or 4.6,
-            EnchufadoCoordinator.power_low or 4.6,
+            self.power_high or 4.6,
+            self.power_low or 4.6,
         ):
             if p["start_date"] not in existing_by_start:
                 existing_by_start[p["start_date"]] = p
@@ -671,8 +705,7 @@ class EnchufadoCoordinator:
         result = sorted(existing_by_start.values(), key=lambda p: p["start_date"])
         return result
 
-    @staticmethod
-    async def get_bill(hass, billing_period, consumptions):
+    async def get_bill(self, billing_period, consumptions):
         """Extract consumption for one billing period and request CNMC estimate."""
         start_ts = madrid_timestamp(billing_period["start_date"])
         end_ts = madrid_timestamp(billing_period["end_date"]) + 86399
@@ -695,24 +728,24 @@ class EnchufadoCoordinator:
             billing_period["start_date"], billing_period["end_date"], len(period_consumptions),
         )
         updated, _ = await calculate_bill(
+            self.session,
             billing_period,
-            EnchufadoCoordinator.cups or "",
+            self.cups or "",
             period_consumptions,
-            EnchufadoCoordinator.zip_code or "",
+            self.zip_code or "",
         )
         return updated
 
-    @staticmethod
-    async def calculate_bills(hass, billing_periods, consumptions, force_update=False):
+    async def calculate_bills(self, billing_periods, consumptions, force_update=False):
         """Calculate CNMC bills for recent periods and publish enchufado.current_bill state."""
         if not billing_periods or not consumptions:
             return
 
         bills_number = 5
-        ent_registry = er.async_get(hass)
+        ent_registry = er.async_get(self.hass)
         entity_id = ent_registry.async_get_entity_id("number", DOMAIN, "enchufado_bills_number")
         if entity_id:
-            state = hass.states.get(entity_id)
+            state = self.hass.states.get(entity_id)
             if state and state.state not in (None, "unknown", "unavailable"):
                 try:
                     bills_number = int(float(state.state))
@@ -728,7 +761,7 @@ class EnchufadoCoordinator:
             has_cost = "total_cost" in period and period["total_cost"] not in ("", None)
             if force_update or not has_cost:
                 try:
-                    await EnchufadoCoordinator.get_bill(hass, period, consumptions)
+                    await self.get_bill(period, consumptions)
                 except Exception as err:
                     _LOGGER.error(
                         "calculate_bills: error processing %s: %s",
@@ -737,9 +770,9 @@ class EnchufadoCoordinator:
                 changed = True
 
         if changed:
-            await hass.async_add_executor_job(
-                EnchufadoCoordinator.save_billing_periods,
-                EnchufadoCoordinator.billing_periods_file,
+            await self.hass.async_add_executor_job(
+                self.save_billing_periods,
+                self.billing_periods_file,
                 billing_periods,
             )
 
@@ -774,11 +807,11 @@ class EnchufadoCoordinator:
 
         # Skip the state write when nothing changed: identical state+attributes
         # would still fire a state-machine event and a recorder event row.
-        current = hass.states.get(CURRENT_BILL_STATE)
+        current = self.hass.states.get(CURRENT_BILL_STATE)
         if current is not None and current.state == state_value and current.attributes == attributes:
             _LOGGER.debug("calculate_bills: current_bill unchanged, skipping state write")
         else:
-            hass.states.async_set(CURRENT_BILL_STATE, state_value, attributes)
+            self.hass.states.async_set(CURRENT_BILL_STATE, state_value, attributes)
         _LOGGER.info("calculate_bills: published %d bills, latest=%.2f €", len(calculated), total_cost if isinstance(total_cost, (int, float)) else 0)
 
         # Insert enchufado:bill as an external statistic (one point per period)
@@ -801,7 +834,7 @@ class EnchufadoCoordinator:
         # user forced it, or once after a restart (the statistic may not exist
         # in a fresh recorder yet).
         if bill_stats and (
-            changed or force_update or not EnchufadoCoordinator.bill_stats_published
+            changed or force_update or not self.bill_stats_published
         ):
-            async_add_external_statistics(hass, EnchufadoCoordinator.bill_metadata, bill_stats)
-            EnchufadoCoordinator.bill_stats_published = True
+            async_add_external_statistics(self.hass, self.bill_metadata, bill_stats)
+            self.bill_stats_published = True

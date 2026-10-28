@@ -1,7 +1,5 @@
 """Unit tests for the CNMC bill simulator."""
-import base64
 import datetime
-import re
 
 import pytest
 
@@ -29,7 +27,7 @@ def _consumptions(month_first=datetime.date(2026, 1, 1), hours=24 * 31, value=0.
 async def test_too_few_points_skipped(monkeypatch):
     period = _period()
     fake = install_fake_session(monkeypatch, [])
-    result, csv = await calculate_bill(period, "CUPS", _consumptions(hours=24), "28001")
+    result, csv = await calculate_bill(fake["session"], period, "CUPS", _consumptions(hours=24), "28001")
     assert result is period
     assert csv is None
     assert fake["calls"] == []  # no HTTP at all
@@ -37,8 +35,8 @@ async def test_too_few_points_skipped(monkeypatch):
 
 async def test_period_must_match_data_range(monkeypatch):
     period = _period()
-    install_fake_session(monkeypatch, [])
-    _, csv = await calculate_bill(period, "CUPS", _consumptions(hours=100), "28001")
+    fake = install_fake_session(monkeypatch, [])
+    _, csv = await calculate_bill(fake["session"], period, "CUPS", _consumptions(hours=100), "28001")
     assert csv is None
 
 
@@ -48,8 +46,8 @@ async def test_gap_over_2h_skipped(monkeypatch):
     keys = sorted(cons)
     cons.pop(keys[25])
     cons.pop(keys[26])
-    install_fake_session(monkeypatch, [])
-    _, csv = await calculate_bill(period, "CUPS", cons, "28001")
+    fake = install_fake_session(monkeypatch, [])
+    _, csv = await calculate_bill(fake["session"], period, "CUPS", cons, "28001")
     assert csv is None
 
 
@@ -59,11 +57,11 @@ async def test_bill_success_fills_cost_fields(monkeypatch):
         "importeTotal": 33.33, "importePotencia": 10.0, "importeEnergia": 20.0,
         "importeAlquiler": 2.0, "importeIVA": 1.33,
     }}
-    install_fake_session(monkeypatch, [
+    fake = install_fake_session(monkeypatch, [
         route("POST", r"cargar/curvaConsumo", FakeResponse(200, text="XYZ123-rest")),
         route("GET", r"ofertas/pvpc", FakeResponse(200, json_data=bill)),
     ])
-    result, csv = await calculate_bill(period, "CUPS", _consumptions(hours=48), "28001")
+    result, csv = await calculate_bill(fake["session"], period, "CUPS", _consumptions(hours=48), "28001")
     assert result["total_cost"] == 33.33
     assert result["power_cost"] == 10.0
     assert result["total_consumption"] == pytest.approx(24.0)
@@ -78,21 +76,21 @@ async def test_bill_success_fills_cost_fields(monkeypatch):
 
 async def test_old_period_marks_cost_dash(monkeypatch):
     period = _period(days=2)
-    install_fake_session(monkeypatch, [
+    fake = install_fake_session(monkeypatch, [
         route("POST", r"cargar/curvaConsumo",
               FakeResponse(200, text=cnmc._MSG_OLD_FILE)),
     ])
-    result, _ = await calculate_bill(period, "CUPS", _consumptions(hours=48), "28001")
+    result, _ = await calculate_bill(fake["session"], period, "CUPS", _consumptions(hours=48), "28001")
     assert result["total_cost"] == "-"
 
 
 async def test_no_data_warning_no_cost(monkeypatch):
     period = _period(days=2)
-    install_fake_session(monkeypatch, [
+    fake = install_fake_session(monkeypatch, [
         route("POST", r"cargar/curvaConsumo",
               FakeResponse(200, text=cnmc._MSG_NO_DATA)),
     ])
-    result, csv = await calculate_bill(period, "CUPS", _consumptions(hours=48), "28001")
+    result, csv = await calculate_bill(fake["session"], period, "CUPS", _consumptions(hours=48), "28001")
     assert "total_cost" not in result
     assert csv is not None
 
@@ -103,8 +101,8 @@ async def test_upload_network_error_swallowed(monkeypatch):
     def boom(**_):
         raise OSError("dns fail")
 
-    install_fake_session(monkeypatch, [route("POST", r"cargar", boom)])
-    result, _ = await calculate_bill(period, "CUPS", _consumptions(hours=48), "28001")
+    fake = install_fake_session(monkeypatch, [route("POST", r"cargar", boom)])
+    result, _ = await calculate_bill(fake["session"], period, "CUPS", _consumptions(hours=48), "28001")
     assert "total_cost" not in result  # no crash, no cost
 
 
@@ -125,11 +123,11 @@ async def test_bill_dates_are_not_taken_from_daily_consumo(monkeypatch):
             {"fecha": "31/12/2025"}, {"fecha": "01/02/2026"},
         ]},
     }
-    install_fake_session(monkeypatch, [
+    fake = install_fake_session(monkeypatch, [
         route("POST", r"cargar/curvaConsumo", FakeResponse(200, text="AB9-x")),
         route("GET", r"ofertas/pvpc", FakeResponse(200, json_data=bill)),
     ])
-    result, _ = await calculate_bill(period, "CUPS", _consumptions(hours=48), "28001")
+    result, _ = await calculate_bill(fake["session"], period, "CUPS", _consumptions(hours=48), "28001")
     assert result["start_date"] == datetime.date(2026, 1, 1)
     assert result["end_date"] == datetime.date(2026, 1, 2)
     assert result["total_cost"] == 10.0

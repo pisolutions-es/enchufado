@@ -5,13 +5,16 @@ esios_token_missing repair issue (strings, severity, mapping all shipped)
 was dead code and the CHANGELOG claim about "missing" ESIOS token errors
 surfacing as repair issues was false.
 """
+import types
+
 import pytest
 from homeassistant.helpers import issue_registry as ir
 
 from custom_components.enchufado import repairs
 from custom_components.enchufado.const import DOMAIN
 from custom_components.enchufado.coordinator import EnchufadoCoordinator
-from custom_components.enchufado.ree import REE
+
+from fakes import FakeSession
 
 pytestmark = pytest.mark.timeout(60)
 
@@ -40,8 +43,9 @@ class _FakeConfig:
 
 
 async def test_missing_token_sets_no_token_signal():
-    EnchufadoCoordinator.set_config(_config(""), _FakeConfig())
-    assert REE.last_error == "no_token"
+    entry = types.SimpleNamespace(entry_id="entry1")
+    coord = EnchufadoCoordinator(_FakeConfig(), entry, _config(""), session=FakeSession([], []))
+    assert coord.ree.last_error == "no_token"
 
     from custom_components.enchufado.repairs import _REE_KEYS
 
@@ -49,25 +53,26 @@ async def test_missing_token_sets_no_token_signal():
 
 
 async def test_present_token_clears_no_token_signal():
-    REE.last_error = "no_token"
-    EnchufadoCoordinator.set_config(_config("tok"), _FakeConfig())
-    assert REE.last_error is None
+    entry = types.SimpleNamespace(entry_id="entry1")
+    coord = EnchufadoCoordinator(_FakeConfig(), entry, _config("tok"), session=FakeSession([], []))
+    assert coord.ree.last_error is None
 
 
 async def test_missing_token_surfaces_esios_token_missing_issue(hass):
-    """End to end: set_config wires the signal, the repairs pass raises the
+    """End to end: coordinator init wires the signal, the repairs pass raises the
     issue with the shipped translation key."""
-    REE.last_error = None
-    EnchufadoCoordinator.set_config(_config(""), _FakeConfig())
-    await repairs.async_manage_repairs(hass)
+    entry = types.SimpleNamespace(entry_id="entry1")
+    coord = EnchufadoCoordinator(hass, entry, _config(""), session=FakeSession([], []))
+    await repairs.async_manage_repairs(hass, coord, entry)
 
     issues = ir.async_get(hass)
-    issue = issues.async_get_issue(DOMAIN, "enchufado_esios_unavailable")
+    issue_key = f"enchufado_esios_unavailable_{entry.entry_id}"
+    issue = issues.async_get_issue(DOMAIN, issue_key)
     assert issue is not None
     assert issue.translation_key == "esios_token_missing"
     assert issue.severity is ir.IssueSeverity.ERROR
 
-    # Adding a token (reload → set_config) clears it on the next cycle.
-    EnchufadoCoordinator.set_config(_config("tok"), _FakeConfig())
-    await repairs.async_manage_repairs(hass)
-    assert issues.async_get_issue(DOMAIN, "enchufado_esios_unavailable") is None
+    # Adding a token (reload → new coordinator) clears it on the next cycle.
+    coord2 = EnchufadoCoordinator(hass, entry, _config("tok"), session=FakeSession([], []))
+    await repairs.async_manage_repairs(hass, coord2, entry)
+    assert issues.async_get_issue(DOMAIN, issue_key) is None

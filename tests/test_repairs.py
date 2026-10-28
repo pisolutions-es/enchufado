@@ -5,8 +5,9 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.enchufado import repairs
 from custom_components.enchufado.const import DOMAIN
-from custom_components.enchufado.datadis import Datadis
-from custom_components.enchufado.ree import REE
+from custom_components.enchufado.coordinator import EnchufadoCoordinator
+
+from fakes import FakeSession
 
 pytestmark = pytest.mark.timeout(60)
 
@@ -15,46 +16,65 @@ def _issue_ids(hass):
     return {issue_id for (domain, issue_id) in ir.async_get(hass).issues if domain == DOMAIN}
 
 
-async def test_datadis_error_creates_issue_and_recovery_clears(hass):
-    Datadis.last_error = "network"
-    REE.last_error = None
-    await repairs.async_manage_repairs(hass)
-    assert "enchufado_datadis_unavailable" in _issue_ids(hass)
+def _make_coord(hass):
+    entry = MockConfigEntry(domain=DOMAIN, data={}, entry_id="entry1")
+    config = {
+        "datadis_user": "u",
+        "datadis_password": "p",
+        "cups": "CUPS",
+        "distributor_code": "2",
+        "point_type": 1,
+        "esios_token": "tok",
+    }
+    coord = EnchufadoCoordinator(hass, entry, config, session=FakeSession([], []))
+    return entry, coord
 
-    Datadis.last_error = "quota"
-    await repairs.async_manage_repairs(hass)  # updated in place, no duplicate
+
+async def test_datadis_error_creates_issue_and_recovery_clears(hass):
+    entry, coord = _make_coord(hass)
+    coord.datadis.last_error = "network"
+    coord.ree.last_error = None
+    await repairs.async_manage_repairs(hass, coord, entry)
+    assert f"enchufado_datadis_unavailable_{entry.entry_id}" in _issue_ids(hass)
+
+    coord.datadis.last_error = "quota"
+    await repairs.async_manage_repairs(hass, coord, entry)  # updated in place, no duplicate
     assert len(_issue_ids(hass)) == 1
 
-    Datadis.last_error = None
-    await repairs.async_manage_repairs(hass)
+    coord.datadis.last_error = None
+    await repairs.async_manage_repairs(hass, coord, entry)
     assert _issue_ids(hass) == set()
 
 
 async def test_ree_auth_error_maps_to_token_issue(hass):
-    Datadis.last_error = None
-    REE.last_error = "auth"
-    await repairs.async_manage_repairs(hass)
+    entry, coord = _make_coord(hass)
+    coord.datadis.last_error = None
+    coord.ree.last_error = "auth"
+    await repairs.async_manage_repairs(hass, coord, entry)
     issues = ir.async_get(hass)
-    issue = issues.async_get_issue(DOMAIN, "enchufado_esios_unavailable")
+    issue_key = f"enchufado_esios_unavailable_{entry.entry_id}"
+    issue = issues.async_get_issue(DOMAIN, issue_key)
     assert issue is not None
     assert issue.severity is ir.IssueSeverity.ERROR
     assert issue.translation_key == "esios_token_rejected"
 
-    REE.last_error = None
-    await repairs.async_manage_repairs(hass)
-    assert issues.async_get_issue(DOMAIN, "enchufado_esios_unavailable") is None
+    coord.ree.last_error = None
+    await repairs.async_manage_repairs(hass, coord, entry)
+    assert issues.async_get_issue(DOMAIN, issue_key) is None
 
 
 async def test_clear_repairs_on_unload_removes_stale_issues(hass):
-    REE.last_error = "network"
-    await repairs.async_manage_repairs(hass)
-    assert _issue_ids(hass) == {"enchufado_esios_unavailable"}
-    await repairs.async_clear_repairs(hass)
+    entry, coord = _make_coord(hass)
+    coord.ree.last_error = "network"
+    await repairs.async_manage_repairs(hass, coord, entry)
+    assert _issue_ids(hass) == {f"enchufado_esios_unavailable_{entry.entry_id}"}
+    await repairs.async_clear_repairs(hass, entry)
     assert _issue_ids(hass) == set()
-    await repairs.async_clear_repairs(hass)  # idempotent
+    await repairs.async_clear_repairs(hass, entry)  # idempotent
 
 
 async def test_manage_repairs_never_raises(hass, monkeypatch):
     """A broken issue registry must not take down the import cycle."""
+    entry, coord = _make_coord(hass)
     monkeypatch.setattr(repairs, "_manage", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
-    await repairs.async_manage_repairs(hass)  # swallowed
+    await repairs.async_manage_repairs(hass, coord, entry)  # swallowed

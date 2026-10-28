@@ -68,6 +68,7 @@ def _install_stubs():
         "aiohttp",
         ClientTimeout=_ClientTimeout,
         ClientSession=type("ClientSession", (), {}),
+        CookieJar=lambda **kw: None,
         ContentTypeError=type("ContentTypeError", (Exception,), {}),
         ClientError=type("ClientError", (Exception,), {}),
     )
@@ -122,6 +123,11 @@ def _install_stubs():
     _module("homeassistant.util.unit_conversion", EnergyConverter=_EnergyConverter)
 
     _module("homeassistant.helpers")
+    _module(
+        "homeassistant.helpers.aiohttp_client",
+        async_create_clientsession=lambda *a, **k: None,
+        async_get_clientsession=lambda *a, **k: None,
+    )
     _module("homeassistant.helpers.entity_registry")
     _module("homeassistant.helpers.event", async_track_time_change=lambda *a, **k: None)
     _module(
@@ -170,17 +176,17 @@ def _install_stubs():
     cfg_entries = _module("homeassistant.config_entries")
     cfg_entries.ConfigFlow = _ConfigFlow
     cfg_entries.OptionsFlow = _OptionsFlow
+    cfg_entries.ConfigEntryState = types.SimpleNamespace(LOADED="loaded")
 
 
 _install_stubs()
 
 from custom_components.enchufado import cnmc, config_flow, coordinator as coord_mod, ree  # noqa: E402
 from custom_components.enchufado.coordinator import EnchufadoCoordinator  # noqa: E402
-from custom_components.enchufado.datadis import Datadis  # noqa: E402
 from custom_components.enchufado.ree import REE  # noqa: E402
 from custom_components.enchufado.util import madrid_timestamp  # noqa: E402
 
-from fakes import FakeResponse, FakeSession, fake_recorder_hass_data, route  # noqa: E402
+from fakes import FakeResponse, FakeSession, fake_recorder_hass_data, route, use_data_path  # noqa: E402
 
 C_STAT = coord_mod.CONSUMPTION_STATISTIC_ID
 K_STAT = coord_mod.COST_STATISTIC_ID
@@ -237,16 +243,21 @@ class ResumeTestsBase(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self._tmp.cleanup)
         self.hass = FakeHass(self._tmp.name)
 
-        EnchufadoCoordinator.user_files_path = self._tmp.name
-        EnchufadoCoordinator.energy_file = os.path.join(self._tmp.name, "energy_data.csv")
-        EnchufadoCoordinator.billing_periods_file = os.path.join(
-            self._tmp.name, "billing_periods.csv"
+        config = {
+            "datadis_user": "u",
+            "datadis_password": "p",
+            "cups": "CUPS",
+            "distributor_code": "2",
+            "point_type": 1,
+            "power_high": 4.6,
+            "power_low": 4.6,
+            "esios_token": None,  # skip the REE fetch
+        }
+        entry = types.SimpleNamespace(entry_id="test_entry")
+        self.coord = EnchufadoCoordinator(
+            self.hass, entry, config, session=FakeSession([], [])
         )
-        EnchufadoCoordinator.esios_token = None  # skip the REE fetch
-        EnchufadoCoordinator.power_high = 4.6
-        EnchufadoCoordinator.power_low = 4.6
-        Datadis.last_error = None
-        REE.last_error = None
+        use_data_path(self.coord, self._tmp.name)
 
         # Cached history: two full days at 0.5 kWh, 0.1 €/kWh.
         c1, p1 = _with_priced(_day_hours(DAY1, 0.5), 0.1)
@@ -254,15 +265,11 @@ class ResumeTestsBase(unittest.IsolatedAsyncioTestCase):
         self.cached = {**c1, **c2}
         self.cached_prices = {**p1, **p2}
         EnchufadoCoordinator._write_energy_file(
-            EnchufadoCoordinator.energy_file, self.cached, self.cached_prices
+            self.coord.energy_file, self.cached, self.cached_prices
         )
 
         # Fresh data Datadis "returns" for the missing day.
         self.new_day = _day_hours(DAY3, 0.25)
-
-    def tearDown(self):
-        Datadis.last_error = None
-        REE.last_error = None
 
     async def run_import(self, last_stat=None, during_period=None):
         """Run import_energy_data with stubbed recorder APIs.
@@ -303,26 +310,28 @@ class ResumeTestsBase(unittest.IsolatedAsyncioTestCase):
             ctx["cost_stats"] = cost_stats
             return c_stats, cost_stats
 
-        orig_consumptions = Datadis.__dict__["consumptions"]
         orig_get_last = coord_mod.get_last_statistics
         orig_during = coord_mod.statistics_during_period
-        orig_bills = EnchufadoCoordinator.__dict__["calculate_bills"]
+        orig_repairs = coord_mod.async_manage_repairs
 
         async def no_bills(*args, **kwargs):
             return None
 
+        async def no_repairs(*args, **kwargs):
+            return None
+
         try:
-            Datadis.consumptions = staticmethod(fake_datadis)
+            self.coord.datadis.consumptions = fake_datadis
             coord_mod.get_last_statistics = fake_get_last
             coord_mod.statistics_during_period = fake_during
-            EnchufadoCoordinator.calculate_bills = staticmethod(no_bills)
+            coord_mod.async_manage_repairs = no_repairs
+            self.coord.calculate_bills = no_bills
             EnchufadoCoordinator.create_statistics = staticmethod(spy)
-            await EnchufadoCoordinator.import_energy_data(self.hass)
+            await self.coord.import_energy_data()
         finally:
-            Datadis.consumptions = orig_consumptions
             coord_mod.get_last_statistics = orig_get_last
             coord_mod.statistics_during_period = orig_during
-            EnchufadoCoordinator.calculate_bills = orig_bills
+            coord_mod.async_manage_repairs = orig_repairs
             EnchufadoCoordinator.create_statistics = orig_create
         return ctx
 
@@ -348,7 +357,7 @@ class TestResumeFromLastStatistic(ResumeTestsBase):
 
         # Statistics on disk must now cover the missing day only.
         consumptions, _prices = EnchufadoCoordinator._read_energy_file(
-            EnchufadoCoordinator.energy_file
+            self.coord.energy_file
         )
         self.assertEqual(len(consumptions), 72)  # 2 cached days + 1 new day
         self.assertIn(madrid_timestamp(datetime.datetime(2026, 3, 3, 0)), consumptions)
@@ -461,7 +470,7 @@ class TestFullRebuildFallback(ResumeTestsBase):
         merged = dict(single)
         merged.update(self.new_day)
         EnchufadoCoordinator._write_energy_file(
-            EnchufadoCoordinator.energy_file, merged, {}
+            self.coord.energy_file, merged, {}
         )
         last_ts = madrid_timestamp(datetime.datetime(2026, 3, 2, 0))  # 03-01 23:00 UTC
         last_stat = {C_STAT: [{"start": float(last_ts), "sum": 0.5}]}
@@ -521,14 +530,17 @@ class OptionsFlowTests(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         self._orig_login = config_flow.async_login
+        self._orig_get_session = config_flow.async_get_clientsession
         self.login_calls = []
 
-        async def fake_login(username, password):
+        async def fake_login(session, username, password):
             self.login_calls.append((username, password))
             return "tok" if password != "bad" else None
 
         config_flow.async_login = fake_login
+        config_flow.async_get_clientsession = lambda _hass: FakeSession([], [])
         self.addCleanup(setattr, config_flow, "async_login", self._orig_login)
+        self.addCleanup(setattr, config_flow, "async_get_clientsession", self._orig_get_session)
 
     async def test_reentered_credentials_are_saved(self):
         flow = self._flow()
@@ -648,7 +660,7 @@ class I18nTests(unittest.TestCase):
 # MINOR-3: shared aiohttp session reuse in ree.py / cnmc.py
 # ---------------------------------------------------------------------------
 class _SessionManagerStub:
-    """Replaces aiohttp.ClientSession(...) — counts instantiations."""
+    """Replaces async_create_clientsession(...) — counts instantiations."""
 
     def __init__(self, session):
         self._session = session
@@ -663,13 +675,14 @@ class _SessionManagerStub:
 
 
 def _install_session_manager(module):
-    """Point module.aiohttp.ClientSession at a stub; returns (manager, restore)."""
+    """Point module.async_create_clientsession at a stub; returns (manager, restore)."""
     manager = _SessionManagerStub(FakeSession([], []))
-    orig = module.aiohttp.ClientSession
-    module.aiohttp.ClientSession = manager
+    orig = getattr(module, "async_create_clientsession", None)
+    module.async_create_clientsession = manager
 
     def restore():
-        module.aiohttp.ClientSession = orig
+        if orig is not None:
+            module.async_create_clientsession = orig
 
     return manager, restore
 
@@ -710,18 +723,16 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         for restore in self._restores:
             restore()
-        # Drop the module-level sessions between tests.
-        asyncio.run(ree.close_session())
-        asyncio.run(cnmc.close_session())
 
     def test_ree_reuses_shared_session(self):
         manager, restore = _install_session_manager(ree)
         self._restores.append(restore)
         manager._session._routes = _ree_routes()
+        client = REE(None, token="tok")
 
         async def twice():
-            await REE.pvpc(DAY1, DAY1, "tok")
-            await REE.pvpc(DAY2, DAY2, "tok")
+            await client.pvpc(DAY1, DAY1)
+            await client.pvpc(DAY2, DAY2)
 
         asyncio.run(twice())
         self.assertEqual(manager.created, 1)  # one session, two requests
@@ -735,45 +746,44 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
         manager, restore = _install_session_manager(ree)
         self._restores.append(restore)
         manager._session._routes = _ree_routes()
+        client = REE(None, token="tok")
 
-        await REE.pvpc(DAY1, DAY1, "tok")
-        await ree.close_session()
-        await REE.pvpc(DAY2, DAY2, "tok")
+        await client.pvpc(DAY1, DAY1)
+        await client.close()
+        await client.pvpc(DAY2, DAY2)
 
         self.assertEqual(manager.created, 2)  # closed → a fresh session is built
 
     async def test_ree_parses_prices_over_shared_session(self):
         manager, restore = _install_session_manager(ree)
         self._restores.append(restore)
-
         manager._session._routes = _ree_routes()
+        client = REE(None, token="tok")
 
-        prices = await REE.pvpc(DAY1, DAY1, "tok")
+        prices = await client.pvpc(DAY1, DAY1)
 
         self.assertEqual(prices, {madrid_timestamp(DAY1): 0.1})  # MWh → €/kWh
-        self.assertIsNone(REE.last_error)
+        self.assertIsNone(client.last_error)
 
     async def test_cnmc_reuses_shared_session(self):
-        manager, restore = _install_session_manager(cnmc)
-        self._restores.append(restore)
+        session = FakeSession([], [])
         period, consumptions, bill_payload = _cnmc_fixtures()
-        manager._session._routes = [
+        session._routes = [
             route("POST", r"comparador\.cnmc\.gob\.es.*cargar.*", FakeResponse(200, text="file123-rest")),
             route("GET", r"comparador\.cnmc\.gob\.es.*ofertas.*", FakeResponse(200, json_data=bill_payload)),
         ]
 
         async def twice():
             p1 = dict(period)
-            await cnmc.calculate_bill(p1, "CUPS", consumptions, "28001")
+            await cnmc.calculate_bill(session, p1, "CUPS", consumptions, "28001")
             p2 = dict(period)
-            await cnmc.calculate_bill(p2, "CUPS", consumptions, "28001")
+            await cnmc.calculate_bill(session, p2, "CUPS", consumptions, "28001")
             return p1, p2
 
         p1, p2 = await twice()
 
-        self.assertEqual(manager.created, 1)  # one session for both bill calls
-        # 2 uploads + 2 bill requests, each carrying the per-request timeout.
-        calls = manager._session.calls
+        # 2 uploads + 2 bill requests on the passed shared session, each carrying the per-request timeout.
+        calls = session.calls
         self.assertEqual(len(calls), 4)
         for call in calls:
             self.assertIs(call["kwargs"]["timeout"], cnmc._TIMEOUT)

@@ -11,9 +11,8 @@ from custom_components.enchufado.const import (
     CONF_ZIP_CODE,
     DOMAIN,
 )
-from custom_components.enchufado.datadis import Datadis
 
-from fakes import FakeResponse, install_fake_session, route
+from fakes import FakeResponse, install_fake_session, patch_clientsession, route
 
 SUPPLIES = {"supplies": [
     {"cups": "CUPS-A", "pointType": "1", "distributorCode": "2", "postalCode": "28001"},
@@ -25,14 +24,18 @@ CONTRACT = {"contract": [{"startDate": "2024-01-01", "contractedPowerkW": [5.75,
 @pytest.fixture
 def mock_datadis(monkeypatch):
     """Login+supplies always OK; entry setup's background import gets empty data."""
-    return lambda routes: install_fake_session(monkeypatch, [
-        *routes,
-        route("POST", r"nikola-auth", FakeResponse(200, text="tok")),
-        route("GET", r"get-supplies", FakeResponse(200, json_data=SUPPLIES)),
-        route("GET", r"get-consumption-data", FakeResponse(200, json_data=[])),
-        route("GET", r"api\.esios\.ree\.es",
-              FakeResponse(200, json_data={"indicator": {"values": []}})),
-    ])
+    def _setup(routes):
+        fake = install_fake_session(monkeypatch, [
+            *routes,
+            route("POST", r"nikola-auth", FakeResponse(200, text="tok")),
+            route("GET", r"get-supplies", FakeResponse(200, json_data=SUPPLIES)),
+            route("GET", r"get-consumption-data", FakeResponse(200, json_data=[])),
+            route("GET", r"api\.esios\.ree\.es",
+                  FakeResponse(200, json_data={"indicator": {"values": []}})),
+        ])
+        patch_clientsession(monkeypatch, fake["session"])
+        return fake
+    return _setup
 
 
 async def test_full_flow_creates_entry(recorder_mock, hass, mock_datadis):
@@ -60,9 +63,10 @@ async def test_full_flow_creates_entry(recorder_mock, hass, mock_datadis):
 
 
 async def test_login_failure_shows_cannot_connect(recorder_mock, hass, monkeypatch):
-    install_fake_session(monkeypatch, [
+    fake = install_fake_session(monkeypatch, [
         route("POST", r"nikola-auth", FakeResponse(401, text="no")),
     ])
+    patch_clientsession(monkeypatch, fake["session"])
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": "user"},
         data={"datadis_user": "u", "datadis_password": "p",
@@ -73,10 +77,11 @@ async def test_login_failure_shows_cannot_connect(recorder_mock, hass, monkeypat
 
 
 async def test_no_supplies_shows_error(recorder_mock, hass, monkeypatch):
-    install_fake_session(monkeypatch, [
+    fake = install_fake_session(monkeypatch, [
         route("POST", r"nikola-auth", FakeResponse(200, text="tok")),
         route("GET", r"get-supplies", FakeResponse(200, json_data={"supplies": []})),
     ])
+    patch_clientsession(monkeypatch, fake["session"])
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": "user"},
         data={"datadis_user": "u", "datadis_password": "p",

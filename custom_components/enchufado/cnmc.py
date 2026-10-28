@@ -39,26 +39,14 @@ _MSG_BAD_FILE = "Aviso: El formato del fichero de consumo no es el correcto"
 _HEADERS = {"Content-Type": "application/json"}
 _TIMEOUT = aiohttp.ClientTimeout(total=120, connect=15)
 
-_session: aiohttp.ClientSession | None = None
 
-
-async def _get_session() -> aiohttp.ClientSession:
-    """Shared ClientSession (connection pool reused across billing periods)."""
-    global _session
-    if _session is None or _session.closed:
-        _session = aiohttp.ClientSession()
-    return _session
-
-
-async def close_session() -> None:
-    """Close the shared session; called on integration unload."""
-    global _session
-    if _session is not None and not _session.closed:
-        await _session.close()
-    _session = None
-
-
-async def calculate_bill(billing_period: dict, cups: str, consumptions: dict, zip_code: str):
+async def calculate_bill(
+    session: aiohttp.ClientSession,
+    billing_period: dict,
+    cups: str,
+    consumptions: dict,
+    zip_code: str,
+):
     """Simulate a bill via CNMC.
 
     consumptions: {unix_timestamp: kwh_value}  (plain floats, not dicts)
@@ -108,7 +96,6 @@ async def calculate_bill(billing_period: dict, cups: str, consumptions: dict, zi
     encoded = base64.b64encode(csv_data.encode("utf-8")).decode("utf-8")
 
     try:
-        session = await _get_session()
         # Step 1: upload consumption curve
         energy_file = None
         async with session.post(

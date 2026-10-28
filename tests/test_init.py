@@ -12,7 +12,7 @@ from custom_components.enchufado.const import (
     DOMAIN,
 )
 
-from fakes import FakeResponse, install_fake_session, route
+from fakes import FakeResponse, install_fake_session, patch_clientsession, route
 
 pytestmark = pytest.mark.timeout(60)
 
@@ -32,12 +32,13 @@ def _entry_data():
 
 
 async def _mock_apis(monkeypatch):
-    install_fake_session(monkeypatch, [
+    fake = install_fake_session(monkeypatch, [
         route("POST", r"nikola-auth", FakeResponse(200, text="tok")),
         route("GET", r"get-consumption-data", FakeResponse(200, json_data=[])),
         route("GET", r"api\.esios\.ree\.es",
               FakeResponse(200, json_data={"indicator": {"values": []}})),
     ])
+    patch_clientsession(monkeypatch, fake["session"])
 
 
 async def test_setup_and_unload_roundtrip(recorder_mock, hass, monkeypatch):
@@ -97,7 +98,7 @@ async def test_overlapping_import_triggers_are_coalesced(recorder_mock, hass, mo
     release = asyncio.Event()
     calls = []
 
-    async def slow_import(hass_, force=False):
+    async def slow_import(_self, force=False):
         calls.append(force)
         started.set()
         await release.wait()
@@ -149,14 +150,11 @@ async def test_options_override_entry_data(recorder_mock, hass, monkeypatch):
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
-    from custom_components.enchufado.coordinator import EnchufadoCoordinator
-    from custom_components.enchufado.datadis import Datadis
-    from custom_components.enchufado.ree import REE
-
-    assert EnchufadoCoordinator.datadis_password == "new-pass"
-    assert Datadis.password == "new-pass"
-    assert EnchufadoCoordinator.esios_token == "tok-esios"
-    assert REE.last_error is None
+    coordinator = entry.runtime_data
+    assert coordinator.datadis_password == "new-pass"
+    assert coordinator.datadis.password == "new-pass"
+    assert coordinator.esios_token == "tok-esios"
+    assert coordinator.ree.last_error is None
 
 
 async def test_scheduled_import_sleep_cancelled_on_unload(recorder_mock, hass, monkeypatch):
@@ -171,7 +169,7 @@ async def test_scheduled_import_sleep_cancelled_on_unload(recorder_mock, hass, m
 
     calls = []
 
-    async def counting_import(hass_, force=False):
+    async def counting_import(_self, force=False):
         calls.append(force)
 
     monkeypatch.setattr(coordinator.EnchufadoCoordinator, "import_energy_data", counting_import)
@@ -201,9 +199,9 @@ async def test_scheduled_import_sleep_cancelled_on_unload(recorder_mock, hass, m
     assert entry._tasks, "scheduled import never reached its jitter sleep"
 
     # Unload while the jitter is still pending. HA's unload awaits the entry's
-    # tracked tasks (bounded) after the component has already popped the
-    # entry data, so when the sleep elapses inside that window _import_task
-    # sees no entry data and is a no-op — the import never runs.
+    # tracked tasks (bounded) after the component has already shut down the
+    # coordinator, so when the sleep elapses inside that window _import_task
+    # sees the coordinator shut down and is a no-op — the import never runs.
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
 
@@ -228,7 +226,7 @@ async def test_force_import_while_running_is_queued(recorder_mock, hass, monkeyp
     release = asyncio.Event()
     calls = []
 
-    async def slow_import(hass_, force=False):
+    async def slow_import(_self, force=False):
         calls.append(force)
         started.set()
         await release.wait()
@@ -251,7 +249,7 @@ async def test_force_import_while_running_is_queued(recorder_mock, hass, monkeyp
         hass.services.async_call(DOMAIN, "force_import_energy_data", blocking=False)
     )
     assert await _pump_until(
-        lambda: hass.data[DOMAIN][entry.entry_id].get("pending_force") is True
+        lambda: entry.runtime_data.pending_force is True
     )
     assert calls == [False]
 
@@ -273,14 +271,14 @@ async def test_reprocess_is_ignored_while_import_runs(recorder_mock, hass, monke
 
     reprocessed = []
 
-    async def fake_reprocess(hass_):
+    async def fake_reprocess(_self):
         reprocessed.append(True)
 
     monkeypatch.setattr(
-        coordinator.EnchufadoCoordinator, "reprocess_energy_data", staticmethod(fake_reprocess)
+        coordinator.EnchufadoCoordinator, "reprocess_energy_data", fake_reprocess
     )
 
-    hass.data[DOMAIN][entry.entry_id]["import_running"] = True
+    entry.runtime_data.import_running = True
     await hass.services.async_call(DOMAIN, "reprocess_energy_data", blocking=True)
     await hass.async_block_till_done()
 
@@ -309,7 +307,7 @@ async def test_unload_removes_the_summary_state(recorder_mock, hass, monkeypatch
 
 async def test_config_flow_sets_unique_id_and_refuses_duplicates(recorder_mock, hass, monkeypatch):
     """The CUPS is the unique id: a second entry for the same supply aborts."""
-    install_fake_session(monkeypatch, [
+    fake = install_fake_session(monkeypatch, [
         route("POST", r"nikola-auth", FakeResponse(200, text="tok")),
         route("GET", r"get-supplies", FakeResponse(200, json_data=[{
             "cups": "CUPS-A",
@@ -325,6 +323,7 @@ async def test_config_flow_sets_unique_id_and_refuses_duplicates(recorder_mock, 
         route("GET", r"api\.esios\.ree\.es",
               FakeResponse(200, json_data={"indicator": {"values": []}})),
     ])
+    patch_clientsession(monkeypatch, fake["session"])
 
     async def _run_flow():
         result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
@@ -370,9 +369,6 @@ async def test_options_flow_persists_and_reloads_the_entry(recorder_mock, hass, 
     await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
-    from custom_components.enchufado.coordinator import EnchufadoCoordinator
-    from custom_components.enchufado.datadis import Datadis
-
     result = await hass.config_entries.options.async_init(entry.entry_id)
     assert result["type"] == "form"
     result = await hass.config_entries.options.async_configure(
@@ -382,7 +378,8 @@ async def test_options_flow_persists_and_reloads_the_entry(recorder_mock, hass, 
     assert result["type"] == "create_entry"
     await hass.async_block_till_done()
 
+    coordinator = entry.runtime_data
     assert entry.options["datadis_password"] == "brand-new-pass"
-    assert EnchufadoCoordinator.datadis_password == "brand-new-pass"
-    assert Datadis.password == "brand-new-pass"
-    assert EnchufadoCoordinator.esios_token == "tok-esios"
+    assert coordinator.datadis_password == "brand-new-pass"
+    assert coordinator.datadis.password == "brand-new-pass"
+    assert coordinator.esios_token == "tok-esios"

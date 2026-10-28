@@ -12,51 +12,54 @@ from fakes import FakeResponse, install_fake_session, route
 
 
 @pytest.fixture(autouse=True)
-def reset_datadis_state(monkeypatch):
-    Datadis.setup("u", "p", "cups", "2", 1)
-    datadis._session = None
-    datadis._quota_blocked_until = 0.0
-
+def no_datadis_sleep(monkeypatch):
     async def no_sleep(_seconds):
         return None
 
     monkeypatch.setattr(datadis, "_sleep", no_sleep)
-    yield
-    datadis._session = None
-    datadis._quota_blocked_until = 0.0
 
 
-def _setup_datadis():
-    Datadis.setup("user", "pass", "ES-CUPS", "2", 1, authorized_nif=None)
-    Datadis._token = "tok"
+def _make_datadis(session=None, user_files_path="", token="tok", hass=None) -> Datadis:
+    client = Datadis(
+        hass,
+        user_files_path,
+        "user",
+        "pass",
+        "ES-CUPS",
+        "2",
+        1,
+        authorized_nif=None,
+        session=session,
+    )
+    client._token = token
+    return client
 
 
 async def test_login_and_token_reuse(monkeypatch):
-    Datadis.setup("user", "pass", "ES-CUPS", "2", 1)
-    Datadis._token = None
     fake = install_fake_session(monkeypatch, [
         route("POST", r"nikola-auth/tokens", FakeResponse(200, text="bearer-token")),
         route("GET", r"get-consumption-data", lambda **_: FakeResponse(200, json_data=[])),
     ])
+    client = _make_datadis(session=fake["session"], token=None)
     d = datetime.date(2026, 3, 1)
-    await Datadis.consumptions(d, d)
-    await Datadis.consumptions(d + datetime.timedelta(days=1), d + datetime.timedelta(days=1))
+    await client.consumptions(d, d)
+    await client.consumptions(d + datetime.timedelta(days=1), d + datetime.timedelta(days=1))
     posts = [c for c in fake["calls"] if c["method"] == "POST"]
     assert len(posts) == 1  # one login, token reused
 
 
 async def test_consumptions_parsing_and_reading_type(monkeypatch):
-    _setup_datadis()
     curve = [
         {"date": "2026/03/01", "time": "01:00", "consumptionKWh": "0.5", "obtainMethod": "Real"},
         {"date": "2026/03/01", "time": "02:00", "consumptionKWh": "0.25", "obtainMethod": "Estimate"},
         {"date": "2026/03/01", "time": "garbage", "consumptionKWh": "1"},
     ]
-    install_fake_session(monkeypatch, [
+    fake = install_fake_session(monkeypatch, [
         route("GET", r"get-consumption-data", FakeResponse(200, json_data={"timeCurve": curve})),
     ])
+    client = _make_datadis(session=fake["session"])
     d = datetime.date(2026, 3, 1)
-    result = await Datadis.consumptions(d, d)
+    result = await client.consumptions(d, d)
     t0 = madrid_timestamp(datetime.datetime(2026, 3, 1, 0))
     t1 = madrid_timestamp(datetime.datetime(2026, 3, 1, 1))
     assert result[t0] == {"value": 0.5, "reading_type": "R"}
@@ -65,21 +68,20 @@ async def test_consumptions_parsing_and_reading_type(monkeypatch):
 
 
 async def test_consumptions_out_of_range_filtered(monkeypatch):
-    _setup_datadis()
     curve = [
         {"date": "2026/02/28", "time": "23:00", "consumptionKWh": "1", "obtainMethod": "Real"},
         {"date": "2026/03/01", "time": "01:00", "consumptionKWh": "1", "obtainMethod": "Real"},
     ]
-    install_fake_session(monkeypatch, [
+    fake = install_fake_session(monkeypatch, [
         route("GET", r"get-consumption-data", FakeResponse(200, json_data=curve)),
     ])
+    client = _make_datadis(session=fake["session"])
     d = datetime.date(2026, 3, 1)
-    result = await Datadis.consumptions(d, d)
+    result = await client.consumptions(d, d)
     assert len(result) == 1
 
 
 async def test_consumptions_401_refreshes_token_once(monkeypatch):
-    _setup_datadis()
     state = {"logins": 0, "gets": 0}
 
     def post(**_):
@@ -90,35 +92,34 @@ async def test_consumptions_401_refreshes_token_once(monkeypatch):
         state["gets"] += 1
         return FakeResponse(401 if state["gets"] == 1 else 200, json_data=[])
 
-    install_fake_session(monkeypatch, [
+    fake = install_fake_session(monkeypatch, [
         route("POST", r"nikola-auth", post),
         route("GET", r"get-consumption-data", get),
     ])
+    client = _make_datadis(session=fake["session"])
     d = datetime.date(2026, 3, 1)
-    await Datadis.consumptions(d, d)
+    await client.consumptions(d, d)
     assert state["logins"] == 1
     assert state["gets"] == 2
 
 
 async def test_consumptions_network_error_returns_empty(monkeypatch):
-    _setup_datadis()
-
     def boom(**_):
         raise OSError("connection reset")
 
-    install_fake_session(monkeypatch, [route("GET", r"get-consumption-data", boom)])
+    fake = install_fake_session(monkeypatch, [route("GET", r"get-consumption-data", boom)])
+    client = _make_datadis(session=fake["session"])
     d = datetime.date(2026, 3, 1)
-    assert await Datadis.consumptions(d, d) == {}
+    assert await client.consumptions(d, d) == {}
 
 
 async def test_login_failure_returns_empty(monkeypatch):
-    Datadis.setup("user", "pass", "ES-CUPS", "2", 1)
-    Datadis._token = None
-    install_fake_session(monkeypatch, [
+    fake = install_fake_session(monkeypatch, [
         route("POST", r"nikola-auth", FakeResponse(401, text="bad creds")),
     ])
+    client = _make_datadis(session=fake["session"], token=None)
     d = datetime.date(2026, 3, 1)
-    assert await Datadis.consumptions(d, d) == {}
+    assert await client.consumptions(d, d) == {}
 
 
 async def test_get_supplies_normalizes(monkeypatch):
@@ -127,10 +128,10 @@ async def test_get_supplies_normalizes(monkeypatch):
         {"cups": "B", "pointType": 1, "distributorCode": 8},
         {"incomplete": True},
     ]}
-    install_fake_session(monkeypatch, [
+    fake = install_fake_session(monkeypatch, [
         route("GET", r"get-supplies", FakeResponse(200, json_data=payload)),
     ])
-    supplies = await async_get_supplies("tok")
+    supplies = await async_get_supplies(fake["session"], "tok")
     assert len(supplies) == 2
     assert supplies[0]["distributor_name"] == "E-distribución"
     assert supplies[1]["distributor_name"] == "IDE"
@@ -142,17 +143,16 @@ async def test_get_contract_detail_picks_latest(monkeypatch):
         {"startDate": "2020-01-01", "contractedPowerkW": [3.0]},
         {"startDate": "2024-06-01", "contractedPowerkW": [4.6, 4.6]},
     ]}
-    install_fake_session(monkeypatch, [
+    fake = install_fake_session(monkeypatch, [
         route("GET", r"get-contract-detail", FakeResponse(200, json_data=payload)),
     ])
-    contract = await datadis.async_get_contract_detail("tok", "CUPS", "2")
+    contract = await datadis.async_get_contract_detail(fake["session"], "tok", "CUPS", "2")
     assert contract["startDate"] == "2024-06-01"
 
 
 # ------------------------------------------------------------- resilience
 
 async def test_transient_error_is_retried(monkeypatch):
-    _setup_datadis()
     state = {"attempts": 0}
 
     def flaky(**_):
@@ -161,25 +161,25 @@ async def test_transient_error_is_retried(monkeypatch):
             raise OSError("connection reset")
         return FakeResponse(200, json_data=[])
 
-    install_fake_session(monkeypatch, [route("GET", r"get-consumption-data", flaky)])
+    fake = install_fake_session(monkeypatch, [route("GET", r"get-consumption-data", flaky)])
+    client = _make_datadis(session=fake["session"])
     d = datetime.date(2026, 3, 1)
-    assert await Datadis.consumptions(d, d) == {}
+    assert await client.consumptions(d, d) == {}
     assert state["attempts"] == 3  # recovered on the third attempt
 
 
 async def test_5xx_retried_then_gives_up(monkeypatch):
-    _setup_datadis()
     fake = install_fake_session(monkeypatch, [
         route("GET", r"get-consumption-data", FakeResponse(503, text="unavailable")),
     ])
+    client = _make_datadis(session=fake["session"])
     d = datetime.date(2026, 3, 1)
-    assert await Datadis.consumptions(d, d) == {}
+    assert await client.consumptions(d, d) == {}
     gets = [c for c in fake["calls"] if c["method"] == "GET"]
     assert len(gets) == datadis._MAX_RETRIES + 1  # bounded retries
 
 
 async def test_retry_after_header_respected(monkeypatch):
-    _setup_datadis()
     delays: list[float] = []
 
     async def capture_sleep(seconds):
@@ -194,76 +194,76 @@ async def test_retry_after_header_respected(monkeypatch):
             return FakeResponse(429, text="slow down", headers={"Retry-After": "7"})
         return FakeResponse(200, json_data=[])
 
-    install_fake_session(monkeypatch, [route("GET", r"get-consumption-data", handler)])
+    fake = install_fake_session(monkeypatch, [route("GET", r"get-consumption-data", handler)])
+    client = _make_datadis(session=fake["session"])
     d = datetime.date(2026, 3, 1)
-    await Datadis.consumptions(d, d)
+    await client.consumptions(d, d)
     assert delays == [7.0]  # waited exactly the advertised seconds
 
 
 async def test_429_without_retry_after_sets_daily_quota(monkeypatch):
-    _setup_datadis()
     fake = install_fake_session(monkeypatch, [
         route("GET", r"get-consumption-data", FakeResponse(429, text="quota")),
     ])
+    client = _make_datadis(session=fake["session"])
     d = datetime.date(2026, 3, 1)
-    await Datadis.consumptions(d, d)
+    await client.consumptions(d, d)
     gets_round1 = len([c for c in fake["calls"] if c["method"] == "GET"])
-    assert datadis._quota_blocked_until > __import__("time").time()
+    assert client.quota_blocked_until() > time.time()
     # next cycle: short-circuited, no HTTP at all
-    await Datadis.consumptions(d, d)
+    await client.consumptions(d, d)
     assert len([c for c in fake["calls"] if c["method"] == "GET"]) == gets_round1
 
 
 async def test_shared_session_with_timeout(monkeypatch):
-    _setup_datadis()
     fake = install_fake_session(monkeypatch, [
         route("GET", r"get-consumption-data", FakeResponse(200, json_data=[])),
     ])
+    client = _make_datadis(session=None)
     d = datetime.date(2026, 3, 1)
-    await Datadis.consumptions(d, d)
-    await Datadis.consumptions(d + datetime.timedelta(days=1), d + datetime.timedelta(days=1))
+    await client.consumptions(d, d)
+    await client.consumptions(d + datetime.timedelta(days=1), d + datetime.timedelta(days=1))
     assert fake["manager"].created == 1  # one session for both requests
     assert fake["manager"].timeouts[0].total == datadis._TIMEOUT.total
 
 
 async def test_close_session_recreates_next_time(monkeypatch):
-    _setup_datadis()
     fake = install_fake_session(monkeypatch, [
         route("GET", r"get-consumption-data", FakeResponse(200, json_data=[])),
     ])
+    client = _make_datadis(session=None)
     d = datetime.date(2026, 3, 1)
-    await Datadis.consumptions(d, d)
-    await datadis.close_session()
+    await client.consumptions(d, d)
+    await client.close()
     assert fake["closed"]  # underlying session was closed
-    await Datadis.consumptions(d, d)
+    await client.consumptions(d, d)
     assert fake["manager"].created == 2  # fresh session after close
 
 
-def test_quota_state_persists_atomically_and_reloads(tmp_path, monkeypatch):
+def test_quota_state_persists_atomically_and_reloads(tmp_path):
     """The quota window must survive a restart, and never be half-written."""
-    monkeypatch.setattr(Datadis, "user_files_path", str(tmp_path))
-    datadis._quota_blocked_until = 1_900_000_000.0
+    client = _make_datadis(user_files_path=str(tmp_path))
+    client._quota_blocked_until = 1_900_000_000.0
 
-    Datadis.persist_quota_state()
+    client.persist_quota_state()
 
     state = tmp_path / "datadis_quota_state.json"
     assert state.exists()
     assert not (tmp_path / "datadis_quota_state.json.tmp").exists()  # no leftovers
 
-    datadis._quota_blocked_until = 0.0
-    Datadis.load_quota_state()
-    assert datadis._quota_blocked_until == 1_900_000_000.0
+    reloaded = _make_datadis(user_files_path=str(tmp_path))
+    reloaded.load_quota_state()
+    assert reloaded.quota_blocked_until() == 1_900_000_000.0
 
 
-def test_quota_state_corrupt_file_is_ignored(tmp_path, monkeypatch):
+def test_quota_state_corrupt_file_is_ignored(tmp_path):
     """A truncated JSON must not raise nor poison the window."""
-    monkeypatch.setattr(Datadis, "user_files_path", str(tmp_path))
     (tmp_path / "datadis_quota_state.json").write_text("{not json")
-    datadis._quota_blocked_until = 0.0
+    client = _make_datadis(user_files_path=str(tmp_path))
 
-    Datadis.load_quota_state()
+    client.load_quota_state()
 
-    assert datadis._quota_blocked_until == 0.0
+    assert client.quota_blocked_until() == 0.0
 
 
 async def test_quota_window_reports_quota_not_auth(monkeypatch):
@@ -273,14 +273,13 @@ async def test_quota_window_reports_quota_not_auth(monkeypatch):
     used to set last_error="auth" and Repairs asked the user to change a
     perfectly valid password.
     """
-    _setup_datadis()
-    Datadis._token = None
     fake = install_fake_session(monkeypatch, [])  # any HTTP call fails the test
-    datadis._quota_blocked_until = time.time() + 3600
+    client = _make_datadis(session=fake["session"], token=None)
+    client._quota_blocked_until = time.time() + 3600
     d = datetime.date(2026, 3, 1)
 
-    assert await Datadis.consumptions(d, d) == {}
-    assert Datadis.last_error == "quota"
+    assert await client.consumptions(d, d) == {}
+    assert client.last_error == "quota"
     assert fake["calls"] == []
 
 
@@ -297,15 +296,15 @@ async def test_dst_fall_back_25_hour_day_is_complete(monkeypatch):
     strptime rejects hour 24, so that record used to fall into the except and
     the day stayed one hour short.
     """
-    _setup_datadis()
     times = [f"{h:02d}:00" for h in range(1, 26)]
-    install_fake_session(monkeypatch, [
+    fake = install_fake_session(monkeypatch, [
         route("GET", r"get-consumption-data",
               FakeResponse(200, json_data={"timeCurve": _dst_records(times)})),
     ])
+    client = _make_datadis(session=fake["session"])
     d = datetime.date(2026, 10, 25)
 
-    result = await Datadis.consumptions(d, d)
+    result = await client.consumptions(d, d)
 
     assert len(result) == 25
     base = madrid_timestamp(d)
@@ -314,16 +313,16 @@ async def test_dst_fall_back_25_hour_day_is_complete(monkeypatch):
 
 async def test_dst_fall_back_duplicate_hour_is_not_collapsed(monkeypatch):
     """Distributors that repeat "03:00" must still yield 25 distinct hours."""
-    _setup_datadis()
     times = [f"{h:02d}:00" for h in range(1, 25)]  # 01:00 … 24:00
     times.insert(3, "03:00")  # the repeated local hour
-    install_fake_session(monkeypatch, [
+    fake = install_fake_session(monkeypatch, [
         route("GET", r"get-consumption-data",
               FakeResponse(200, json_data={"timeCurve": _dst_records(times)})),
     ])
+    client = _make_datadis(session=fake["session"])
     d = datetime.date(2026, 10, 25)
 
-    result = await Datadis.consumptions(d, d)
+    result = await client.consumptions(d, d)
 
     assert len(result) == 25
     base = madrid_timestamp(d)
@@ -332,15 +331,15 @@ async def test_dst_fall_back_duplicate_hour_is_not_collapsed(monkeypatch):
 
 async def test_regular_day_is_unchanged(monkeypatch):
     """The DST logic must not shift an ordinary 24-hour day."""
-    _setup_datadis()
     times = [f"{h:02d}:00" for h in range(1, 25)]
-    install_fake_session(monkeypatch, [
+    fake = install_fake_session(monkeypatch, [
         route("GET", r"get-consumption-data",
               FakeResponse(200, json_data={"timeCurve": _dst_records(times, day="2026/03/01")})),
     ])
+    client = _make_datadis(session=fake["session"])
     d = datetime.date(2026, 3, 1)
 
-    result = await Datadis.consumptions(d, d)
+    result = await client.consumptions(d, d)
 
     assert len(result) == 24
     base = madrid_timestamp(d)
@@ -349,15 +348,15 @@ async def test_regular_day_is_unchanged(monkeypatch):
 
 async def test_dst_spring_forward_23_hour_day(monkeypatch):
     """29 March 2026 has 23 hours; parsing must yield 23 contiguous hours."""
-    _setup_datadis()
     times = [f"{h:02d}:00" for h in range(1, 24)]
-    install_fake_session(monkeypatch, [
+    fake = install_fake_session(monkeypatch, [
         route("GET", r"get-consumption-data",
               FakeResponse(200, json_data={"timeCurve": _dst_records(times, day="2026/03/29")})),
     ])
+    client = _make_datadis(session=fake["session"])
     d = datetime.date(2026, 3, 29)
 
-    result = await Datadis.consumptions(d, d)
+    result = await client.consumptions(d, d)
 
     assert len(result) == 23
     base = madrid_timestamp(d)

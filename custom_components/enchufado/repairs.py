@@ -13,13 +13,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 
 from .const import DOMAIN
-from .datadis import Datadis
-from .ree import REE
 
 _LOGGER = logging.getLogger(__name__)
-
-_ISSUE_DATADIS = f"{DOMAIN}_datadis_unavailable"
-_ISSUE_REE = f"{DOMAIN}_esios_unavailable"
 
 # one translation_key per failure reason (UI-localizable, no raw placeholders)
 _DATADIS_KEYS = {
@@ -32,6 +27,14 @@ _REE_KEYS = {
     "no_token": "esios_token_missing",
     "network": "esios_unreachable",
 }
+
+
+def _datadis_issue_id(entry) -> str:
+    return f"{DOMAIN}_datadis_unavailable_{entry.entry_id}"
+
+
+def _ree_issue_id(entry) -> str:
+    return f"{DOMAIN}_esios_unavailable_{entry.entry_id}"
 
 
 def _manage(hass: HomeAssistant, key: str, translation_key: str | None,
@@ -50,26 +53,28 @@ def _manage(hass: HomeAssistant, key: str, translation_key: str | None,
     )
 
 
-async def async_manage_repairs(hass: HomeAssistant) -> None:
+async def async_manage_repairs(hass: HomeAssistant, coordinator, entry) -> None:
     """Create or clear repair issues matching the clients' health signals."""
     try:
+        datadis_err = coordinator.datadis.last_error
+        ree_err = coordinator.ree.last_error
         _manage(
             hass,
-            _ISSUE_DATADIS,
-            _DATADIS_KEYS.get(Datadis.last_error) if Datadis.last_error else None,
-            ir.IssueSeverity.ERROR if Datadis.last_error == "auth" else ir.IssueSeverity.WARNING,
+            _datadis_issue_id(entry),
+            _DATADIS_KEYS.get(datadis_err) if datadis_err else None,
+            ir.IssueSeverity.ERROR if datadis_err == "auth" else ir.IssueSeverity.WARNING,
         )
         _manage(
             hass,
-            _ISSUE_REE,
-            _REE_KEYS.get(REE.last_error) if REE.last_error else None,
-            ir.IssueSeverity.ERROR if REE.last_error in ("auth", "no_token") else ir.IssueSeverity.WARNING,
+            _ree_issue_id(entry),
+            _REE_KEYS.get(ree_err) if ree_err else None,
+            ir.IssueSeverity.ERROR if ree_err in ("auth", "no_token") else ir.IssueSeverity.WARNING,
         )
     except Exception:  # repairs must never break the import cycle
         _LOGGER.exception("Failed to update Enchufado repair issues")
 
 
-async def async_clear_repairs(hass: HomeAssistant) -> None:
+async def async_clear_repairs(hass: HomeAssistant, entry) -> None:
     """Remove our issues on unload so stale ones don't outlive the integration."""
-    for key in (_ISSUE_DATADIS, _ISSUE_REE):
+    for key in (_datadis_issue_id(entry), _ree_issue_id(entry)):
         ir.async_delete_issue(hass, DOMAIN, key)

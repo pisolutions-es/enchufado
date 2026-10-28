@@ -1,10 +1,8 @@
 """Diagnostics must be safe to paste into a public issue."""
 import json
 
-import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.enchufado import datadis
 from custom_components.enchufado.const import (
     BILLING_PERIODS_FILENAME,
     CONF_CUPS,
@@ -14,7 +12,8 @@ from custom_components.enchufado.const import (
 )
 from custom_components.enchufado.coordinator import EnchufadoCoordinator
 from custom_components.enchufado.diagnostics import async_get_config_entry_diagnostics
-from custom_components.enchufado.ree import REE
+
+from fakes import FakeSession
 
 CUPS = "ES0021000012345678AB"
 NIF = "12345678Z"
@@ -49,10 +48,14 @@ async def test_diagnostics_redacts_personal_data(hass, tmp_path):
     )
     entry.add_to_hass(hass)
 
-    EnchufadoCoordinator.user_files_path = str(tmp_path)
+    coordinator = EnchufadoCoordinator(
+        hass, entry, {**entry.data, **entry.options}, session=FakeSession([], [])
+    )
+    coordinator.user_files_path = str(tmp_path)
+    coordinator.datadis._quota_blocked_until = 1_900_000_000.0
+    coordinator.ree.last_error = "no_token"
+    entry.runtime_data = coordinator
     (tmp_path / ENERGY_FILENAME).write_text("date,timestamp,consumption,price,reading_type\n")
-    datadis._quota_blocked_until = 1_900_000_000.0
-    REE.last_error = "no_token"
 
     diag = await async_get_config_entry_diagnostics(hass, entry)
     text = json.dumps(diag)
@@ -75,9 +78,13 @@ async def test_diagnostics_without_files(hass, tmp_path):
     entry = MockConfigEntry(domain=DOMAIN, data=_entry_data(), version=1)
     entry.add_to_hass(hass)
 
-    EnchufadoCoordinator.user_files_path = str(tmp_path)
-    datadis._quota_blocked_until = 0.0
-    REE.last_error = None
+    coordinator = EnchufadoCoordinator(
+        hass, entry, dict(entry.data), session=FakeSession([], [])
+    )
+    coordinator.user_files_path = str(tmp_path)
+    coordinator.datadis._quota_blocked_until = 0.0
+    coordinator.ree.last_error = None
+    entry.runtime_data = coordinator
 
     diag = await async_get_config_entry_diagnostics(hass, entry)
 

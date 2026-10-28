@@ -16,18 +16,11 @@ from fakes import FakeResponse, install_fake_session, route
 
 
 @pytest.fixture(autouse=True)
-def reset_datadis_state(monkeypatch):
-    Datadis.setup("u", "p", "cups", "2", 1)
-    datadis._session = None
-    datadis._quota_blocked_until = 0.0
-
+def no_datadis_sleep(monkeypatch):
     async def no_sleep(_seconds):
         return None
 
     monkeypatch.setattr(datadis, "_sleep", no_sleep)
-    yield
-    datadis._session = None
-    datadis._quota_blocked_until = 0.0
 
 
 def test_retry_after_is_capped_by_attempt_budget():
@@ -53,14 +46,14 @@ async def test_request_with_persistent_429_plus_retry_after_terminates(monkeypat
         [route("GET", r"get-consumption-data", lambda **_: FakeResponse(
             429, text="quota", headers={"Retry-After": "60"}))],
     )
-    Datadis.setup("user", "pass", "ES-CUPS", "2", 1)
-    Datadis._token = "tok"
+    client = Datadis(None, "", "user", "pass", "ES-CUPS", "2", 1, session=fake["session"])
+    client._token = "tok"
 
     d = datetime.date(2026, 3, 1)
-    result = await Datadis.consumptions(d, d)
+    result = await client.consumptions(d, d)
 
     assert result == {}
-    assert Datadis.last_error == "quota"
+    assert client.last_error == "quota"
     assert len([c for c in fake["calls"] if c["method"] == "GET"]) == datadis._MAX_RETRIES + 1
 
 
@@ -70,14 +63,14 @@ async def test_request_with_persistent_500_plus_retry_after_terminates(monkeypat
         [route("GET", r"get-consumption-data", lambda **_: FakeResponse(
             503, text="boom", headers={"Retry-After": "30"}))],
     )
-    Datadis.setup("user", "pass", "ES-CUPS", "2", 1)
-    Datadis._token = "tok"
+    client = Datadis(None, "", "user", "pass", "ES-CUPS", "2", 1, session=fake["session"])
+    client._token = "tok"
 
     d = datetime.date(2026, 3, 1)
-    result = await Datadis.consumptions(d, d)
+    result = await client.consumptions(d, d)
 
     assert result == {}
-    assert Datadis.last_error == "network"
+    assert client.last_error == "network"
     assert len([c for c in fake["calls"] if c["method"] == "GET"]) == datadis._MAX_RETRIES + 1
 
 
@@ -88,7 +81,7 @@ async def test_login_with_persistent_429_plus_retry_after_terminates(monkeypatch
             429, text="slow down", headers={"Retry-After": "60"}))],
     )
 
-    token = await async_login("user", "pass")
+    token = await async_login(fake["session"], "user", "pass")
 
     assert token is None
     posts = [c for c in fake["calls"] if c["method"] == "POST"]

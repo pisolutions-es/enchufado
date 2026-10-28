@@ -14,6 +14,7 @@ import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import selector
 
 from .const import (
@@ -75,11 +76,12 @@ class EnchufadoConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             authorized_nif = user_input.get(CONF_AUTHORIZED_NIF, "").strip() or None
             esios_token = user_input[CONF_ESIOS_TOKEN].strip()
 
-            token = await async_login(username, password)
+            session = async_get_clientsession(self.hass)
+            token = await async_login(session, username, password)
             if token is None:
                 errors["base"] = "cannot_connect"
             else:
-                supplies = await async_get_supplies(token, authorized_nif)
+                supplies = await async_get_supplies(session, token, authorized_nif)
                 if not supplies:
                     errors["base"] = "no_supplies"
                 else:
@@ -117,6 +119,7 @@ class EnchufadoConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             power_low = 4.6
             try:
                 contract = await async_get_contract_detail(
+                    async_get_clientsession(self.hass),
                     self._token or "",
                     cups_value,
                     supply["distributor_code"],
@@ -180,7 +183,9 @@ class EnchufadoOptionsFlow(config_entries.OptionsFlow):
                 password != current.get(CONF_DATADIS_PASSWORD)
             )
             if credentials_changed:
-                token = await async_login(username, password)
+                token = await async_login(
+                    async_get_clientsession(self.hass), username, password
+                )
                 if token is None:
                     errors["base"] = "cannot_connect"
 

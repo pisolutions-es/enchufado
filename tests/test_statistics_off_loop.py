@@ -7,15 +7,15 @@ the event loop for 100-400 ms per rebuild.
 """
 import concurrent.futures
 import datetime
+import types
 
 import pytest
 
 from custom_components.enchufado import coordinator as coord_mod
 from custom_components.enchufado.coordinator import EnchufadoCoordinator
-from custom_components.enchufado.datadis import Datadis
 from custom_components.enchufado.util import madrid_timestamp
 
-from fakes import fake_recorder_hass_data
+from fakes import FakeSession, fake_recorder_hass_data
 
 pytestmark = pytest.mark.timeout(60)
 
@@ -24,6 +24,7 @@ class RecordingHass:
     """Fake hass: runs executor jobs in a real thread and records them."""
 
     def __init__(self):
+        self.config = types.SimpleNamespace(path=lambda *_a: "/tmp/enchufado-test")
         self.executor_jobs = []
         self.external_stats = []
         self.data = fake_recorder_hass_data(self)
@@ -32,6 +33,17 @@ class RecordingHass:
         self.executor_jobs.append(fn)
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
             return ex.submit(fn, *args).result()
+
+
+def _config():
+    return {
+        "datadis_user": "u",
+        "datadis_password": "p",
+        "cups": "CUPS",
+        "distributor_code": "2",
+        "point_type": 1,
+        "esios_token": "tok",
+    }
 
 
 def _two_years_of_hourly_data():
@@ -51,10 +63,11 @@ async def test_reprocess_runs_create_statistics_in_executor(monkeypatch):
     async def fake_load(hass, file_path, start_date=None):
         return consumptions, prices
 
-    monkeypatch.setattr(EnchufadoCoordinator, "load_energy_data", fake_load)
+    monkeypatch.setattr(EnchufadoCoordinator, "load_energy_data", staticmethod(fake_load))
     hass = RecordingHass()
+    coord = EnchufadoCoordinator(hass, None, _config(), session=FakeSession([], []))
 
-    await EnchufadoCoordinator.reprocess_energy_data(hass)
+    await coord.reprocess_energy_data()
 
     assert EnchufadoCoordinator.create_statistics in hass.executor_jobs
     assert len(hass.external_stats) == 2  # consumption + cost statistics added
@@ -91,32 +104,33 @@ async def test_import_full_rebuild_runs_in_executor(monkeypatch):
     async def fake_save(hass, file_path, consumptions, prices):
         return None
 
-    async def fake_periods(hass, consumptions):
+    async def fake_periods(consumptions):
         return []
 
-    async def fake_bills(hass, periods, consumptions, force_update=False):
+    async def fake_bills(periods, consumptions, force_update=False):
         return None
 
-    async def fake_repairs(hass):
+    async def fake_repairs(*args, **kwargs):
         return None
 
     def fake_get_last_statistics(*args, **kwargs):
         return {}
 
-    monkeypatch.setattr(EnchufadoCoordinator, "load_energy_data", fake_load)
-    monkeypatch.setattr(EnchufadoCoordinator, "get_data", fake_get_data)
-    monkeypatch.setattr(EnchufadoCoordinator, "save_energy_data", fake_save)
-    monkeypatch.setattr(EnchufadoCoordinator, "get_billing_periods", fake_periods)
-    # No real HTTP: the Datadis client would open a socket (blocked in tests).
-    monkeypatch.setattr(Datadis, "consumptions", staticmethod(fake_datadis))
-    monkeypatch.setattr(EnchufadoCoordinator, "calculate_bills", fake_bills)
+    hass = RecordingHass()
+    coord = EnchufadoCoordinator(hass, None, _config(), session=FakeSession([], []))
+
+    monkeypatch.setattr(EnchufadoCoordinator, "load_energy_data", staticmethod(fake_load))
+    monkeypatch.setattr(EnchufadoCoordinator, "get_data", staticmethod(fake_get_data))
+    monkeypatch.setattr(EnchufadoCoordinator, "save_energy_data", staticmethod(fake_save))
+    monkeypatch.setattr(coord, "get_billing_periods", fake_periods)
+    monkeypatch.setattr(coord.datadis, "consumptions", fake_datadis)
+    monkeypatch.setattr(coord, "calculate_bills", fake_bills)
     monkeypatch.setattr(coord_mod, "async_manage_repairs", fake_repairs)
     monkeypatch.setattr(
         coord_mod, "get_last_statistics", fake_get_last_statistics
     )
     monkeypatch.setattr(coord_mod, "get_instance", lambda hass: hass)
 
-    hass = RecordingHass()
-    await EnchufadoCoordinator.import_energy_data(hass, force_update=True)
+    await coord.import_energy_data(force_update=True)
 
     assert EnchufadoCoordinator.create_statistics in hass.executor_jobs

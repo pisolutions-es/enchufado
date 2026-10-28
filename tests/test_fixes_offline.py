@@ -58,6 +58,7 @@ def _install_stubs():
         "aiohttp",
         ClientTimeout=_ClientTimeout,
         ClientSession=type("ClientSession", (), {}),
+        CookieJar=lambda **kw: None,
         ContentTypeError=type("ContentTypeError", (Exception,), {}),
         ClientError=type("ClientError", (Exception,), {}),
     )
@@ -76,6 +77,10 @@ def _install_stubs():
     const.Platform = _Platform
 
     _module("homeassistant.core", HomeAssistant=type("HomeAssistant", (), {}))
+    _module(
+        "homeassistant.config_entries",
+        ConfigEntryState=types.SimpleNamespace(LOADED="loaded"),
+    )
 
     recorder = _module(
         "homeassistant.components.recorder", get_instance=lambda hass: hass
@@ -114,6 +119,11 @@ def _install_stubs():
     )
 
     _module("homeassistant.helpers")
+    _module(
+        "homeassistant.helpers.aiohttp_client",
+        async_create_clientsession=lambda *a, **k: None,
+        async_get_clientsession=lambda *a, **k: None,
+    )
     _module("homeassistant.helpers.entity_registry")
     _module("homeassistant.helpers.event", async_track_time_change=lambda *a, **k: None)
     _module(
@@ -139,7 +149,6 @@ from custom_components.enchufado.datadis import (  # noqa: E402
     _retry_delay,
     async_login,
 )
-from custom_components.enchufado.ree import REE  # noqa: E402
 from custom_components.enchufado.util import madrid_timestamp  # noqa: E402
 
 from fakes import FakeResponse, FakeSession, route  # noqa: E402
@@ -155,9 +164,6 @@ def _hour(ts_dt, value=0.5):
 # ---------------------------------------------------------------------------
 class RetryBoundedTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        Datadis.setup("user", "pass", "ES-CUPS", "2", 1)
-        Datadis._token = "tok"
-        datadis._quota_blocked_until = 0.0
         self._orig_sleep = datadis._sleep
 
         async def no_sleep(_seconds):
@@ -167,9 +173,6 @@ class RetryBoundedTests(unittest.IsolatedAsyncioTestCase):
 
     def tearDown(self):
         datadis._sleep = self._orig_sleep
-        datadis._session = None
-        datadis._quota_blocked_until = 0.0
-        Datadis.last_error = None
 
     def _fake_session(self, status, retry_after):
         calls = []
@@ -192,24 +195,26 @@ class RetryBoundedTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_persistent_429_with_retry_after_terminates(self):
         session, calls = self._fake_session(429, "60")
-        datadis._session = session
+        client = Datadis(None, "", "user", "pass", "ES-CUPS", "2", 1, session=session)
+        client._token = "tok"
 
         d = datetime.date(2026, 3, 1)
-        result = await Datadis.consumptions(d, d)
+        result = await client.consumptions(d, d)
 
         self.assertEqual(result, {})
-        self.assertEqual(Datadis.last_error, "quota")
+        self.assertEqual(client.last_error, "quota")
         self.assertEqual(len(calls), datadis._MAX_RETRIES + 1)
 
     async def test_persistent_500_with_retry_after_terminates(self):
         session, calls = self._fake_session(503, "30")
-        datadis._session = session
+        client = Datadis(None, "", "user", "pass", "ES-CUPS", "2", 1, session=session)
+        client._token = "tok"
 
         d = datetime.date(2026, 3, 1)
-        result = await Datadis.consumptions(d, d)
+        result = await client.consumptions(d, d)
 
         self.assertEqual(result, {})
-        self.assertEqual(Datadis.last_error, "network")
+        self.assertEqual(client.last_error, "network")
         self.assertEqual(len(calls), datadis._MAX_RETRIES + 1)
 
     async def test_login_with_persistent_429_terminates(self):
@@ -219,9 +224,8 @@ class RetryBoundedTests(unittest.IsolatedAsyncioTestCase):
         )
         session = FakeSession([route("POST", r".*", handler)], calls)
         session.post = session.get  # both hit the same handler
-        datadis._session = session
 
-        token = await async_login("user", "pass")
+        token = await async_login(session, "user", "pass")
 
         self.assertIsNone(token)
         self.assertEqual(len(calls), datadis._MAX_RETRIES + 1)
@@ -342,24 +346,20 @@ def _config(token):
 
 
 class _FakeHass:
-    """Minimal hass for set_config: only hass.config.path is touched."""
+    """Minimal hass for coordinator init: only hass.config.path is touched."""
 
     def __init__(self):
         self.config = types.SimpleNamespace(path=lambda *_a: tempfile.mkdtemp())
 
 
 class TokenSignalTests(unittest.TestCase):
-    def tearDown(self):
-        REE.last_error = None
-
     def test_missing_token_sets_no_token_signal(self):
-        EnchufadoCoordinator.set_config(_config(""), _FakeHass())
-        self.assertEqual(REE.last_error, "no_token")
+        coord = EnchufadoCoordinator(_FakeHass(), None, _config(""), session=FakeSession([], []))
+        self.assertEqual(coord.ree.last_error, "no_token")
 
     def test_present_token_clears_signal(self):
-        REE.last_error = "no_token"
-        EnchufadoCoordinator.set_config(_config("tok"), _FakeHass())
-        self.assertIsNone(REE.last_error)
+        coord = EnchufadoCoordinator(_FakeHass(), None, _config("tok"), session=FakeSession([], []))
+        self.assertIsNone(coord.ree.last_error)
 
     def test_repair_mapping_covers_no_token(self):
         from custom_components.enchufado.repairs import _REE_KEYS
@@ -382,6 +382,7 @@ def _sample_data(hours=60 * 24):
 
 class _RecordingHass:
     def __init__(self):
+        self.config = types.SimpleNamespace(path=lambda *_a: "/tmp/enchufado-test")
         self.executor_jobs = []
         self.external_stats = []
 
@@ -392,9 +393,6 @@ class _RecordingHass:
 
 
 class OffLoopTests(unittest.IsolatedAsyncioTestCase):
-    def tearDown(self):
-        Datadis.last_error = None
-
     async def test_reprocess_runs_create_statistics_in_executor(self):
         consumptions, prices = _sample_data(24)
 
@@ -411,7 +409,8 @@ class OffLoopTests(unittest.IsolatedAsyncioTestCase):
         coord_mod.async_add_external_statistics = fake_add
         try:
             hass = _RecordingHass()
-            await EnchufadoCoordinator.reprocess_energy_data(hass)
+            coord = EnchufadoCoordinator(hass, None, _config(""), session=FakeSession([], []))
+            await coord.reprocess_energy_data()
             self.assertIn(EnchufadoCoordinator.create_statistics, hass.executor_jobs)
             self.assertEqual(len(hass.external_stats), 2)
         finally:

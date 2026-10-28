@@ -28,7 +28,8 @@ async def test_pvpc_parses_values(monkeypatch):
     fake = install_fake_session(monkeypatch, [
         route("GET", r"api\.esios\.ree\.es", FakeResponse(200, json_data=payload)),
     ])
-    result = await REE.pvpc(datetime.date(2026, 3, 1), datetime.date(2026, 3, 1), "token")
+    client = REE(None, token="token", session=fake["session"])
+    result = await client.pvpc(datetime.date(2026, 3, 1), datetime.date(2026, 3, 1))
     assert len(result) == 2
     values = sorted(result.values())
     assert values == [-0.0055, 0.12346]  # MWh→€/kWh, rounded; negative price kept
@@ -38,10 +39,11 @@ async def test_pvpc_parses_values(monkeypatch):
 
 
 async def test_pvpc_non_200_returns_none(monkeypatch):
-    install_fake_session(monkeypatch, [
+    fake = install_fake_session(monkeypatch, [
         route("GET", r"api\.esios\.ree\.es", FakeResponse(429, text="rate limited")),
     ])
-    assert await REE.pvpc(datetime.date(2026, 3, 1), datetime.date(2026, 3, 1), "t") is None
+    client = REE(None, token="t", session=fake["session"])
+    assert await client.pvpc(datetime.date(2026, 3, 1), datetime.date(2026, 3, 1)) is None
 
 
 async def test_pvpc_sends_token_header(monkeypatch):
@@ -49,7 +51,8 @@ async def test_pvpc_sends_token_header(monkeypatch):
     fake = install_fake_session(monkeypatch, [
         route("GET", r"api\.esios\.ree\.es", FakeResponse(200, json_data=payload)),
     ])
-    await REE.pvpc(datetime.date(2026, 3, 1), datetime.date(2026, 3, 1), "secret-token")
+    client = REE(None, token="secret-token", session=fake["session"])
+    await client.pvpc(datetime.date(2026, 3, 1), datetime.date(2026, 3, 1))
     headers = fake["calls"][0]["kwargs"]["headers"]
     assert headers["x-api-key"] == "secret-token"
 
@@ -65,13 +68,14 @@ async def test_transient_5xx_is_retried(monkeypatch):
         return next(responses)
 
     fake = install_fake_session(monkeypatch, [route("GET", r"api\.esios\.ree\.es", handler)])
+    client = REE(None, token="t", session=fake["session"])
 
-    result = await REE.pvpc(datetime.date(2026, 3, 1), datetime.date(2026, 3, 1), "t")
+    result = await client.pvpc(datetime.date(2026, 3, 1), datetime.date(2026, 3, 1))
 
     assert result is not None
     assert len(result) == 1
     assert len(fake["calls"]) == 2
-    assert REE.last_error is None
+    assert client.last_error is None
 
 
 async def test_retries_are_bounded(monkeypatch):
@@ -79,10 +83,11 @@ async def test_retries_are_bounded(monkeypatch):
     fake = install_fake_session(monkeypatch, [
         route("GET", r"api\.esios\.ree\.es", FakeResponse(503, text="busy")),
     ])
+    client = REE(None, token="t", session=fake["session"])
 
-    assert await REE.pvpc(datetime.date(2026, 3, 1), datetime.date(2026, 3, 1), "t") is None
+    assert await client.pvpc(datetime.date(2026, 3, 1), datetime.date(2026, 3, 1)) is None
     assert len(fake["calls"]) == 3
-    assert REE.last_error == "network"
+    assert client.last_error == "network"
 
 
 async def test_auth_error_is_not_retried(monkeypatch):
@@ -90,7 +95,8 @@ async def test_auth_error_is_not_retried(monkeypatch):
     fake = install_fake_session(monkeypatch, [
         route("GET", r"api\.esios\.ree\.es", FakeResponse(401, text="nope")),
     ])
+    client = REE(None, token="t", session=fake["session"])
 
-    assert await REE.pvpc(datetime.date(2026, 3, 1), datetime.date(2026, 3, 1), "t") is None
+    assert await client.pvpc(datetime.date(2026, 3, 1), datetime.date(2026, 3, 1)) is None
     assert len(fake["calls"]) == 1
-    assert REE.last_error == "auth"
+    assert client.last_error == "auth"

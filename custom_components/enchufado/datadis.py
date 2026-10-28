@@ -14,6 +14,7 @@ import re
 import time
 
 import aiohttp
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
 from .util import MADRID_TZ, madrid_timestamp
 
@@ -27,9 +28,6 @@ _URL_CONTRACT = "https://datadis.es/api-private/api/get-contract-detail-v2"
 _TIMEOUT = aiohttp.ClientTimeout(total=60, connect=15)
 _MAX_RETRIES = 3  # extra attempts after the first for transient failures
 _BACKOFF_BASE = 1.0  # seconds; exponential with full jitter, capped at 60s
-
-_session: aiohttp.ClientSession | None = None
-_quota_blocked_until: float = 0.0  # unix ts; 429s with no Retry-After block the day
 
 DISTRIBUTOR_CODES = {
     "1": "Viesgo",
@@ -90,31 +88,6 @@ def _retry_delay(attempt: int, retry_after: str | None) -> float | None:
     return min(60.0, _BACKOFF_BASE * (2**attempt)) * random.uniform(0.5, 1.5)
 
 
-async def _get_session() -> aiohttp.ClientSession:
-    """Shared ClientSession (connection pool + timeouts across requests)."""
-    global _session
-    if _session is None or _session.closed:
-        _session = aiohttp.ClientSession(timeout=_TIMEOUT)
-    return _session
-
-
-async def close_session() -> None:
-    """Close the shared session; called on integration unload."""
-    global _session
-    if _session is not None and not _session.closed:
-        await _session.close()
-    _session = None
-
-
-def quota_blocked_until() -> float:
-    """Unix timestamp until which Datadis requests are short-circuited (0 = none).
-
-    Exposed for diagnostics: the quota window survives restarts, so support
-    needs to know whether an "empty" import is really a 429 hold-off.
-    """
-    return _quota_blocked_until
-
-
 def _redact(text: str) -> str:
     """Strip query strings from URLs embedded in error/exception text.
 
@@ -125,16 +98,25 @@ def _redact(text: str) -> str:
     return re.sub(r"\?[^\s'\"]*", "?<redacted>", str(text))
 
 
-async def _request(token: str, url: str, params: dict) -> tuple:
+async def _request(
+    session: aiohttp.ClientSession,
+    token: str,
+    url: str,
+    params: dict,
+    quota=None,
+) -> tuple:
     """Authenticated GET with timeout, retries and Retry-After support.
 
     Returns (data, status): (None, None) when retries are exhausted or a
     network error persisted, (None, status) on a non-retryable error status.
     A 429 that keeps repeating without Retry-After is treated as the daily
     quota being exhausted: further requests short-circuit until midnight.
+
+    ``quota`` is the owning ``Datadis`` instance, or None for one-off calls
+    made from the config flow (there is no entry yet, so there is no quota
+    window to consult or persist).
     """
-    global _quota_blocked_until
-    if time.time() < _quota_blocked_until:
+    if quota is not None and time.time() < quota.quota_blocked_until():
         _LOGGER.debug("Datadis: daily quota window active, skipping request")
         return None, 429
 
@@ -142,7 +124,6 @@ async def _request(token: str, url: str, params: dict) -> tuple:
     attempt = 0
     while True:
         try:
-            session = await _get_session()
             async with session.get(url, params=params, headers=headers) as resp:
                 if resp.status == 200:
                     try:
@@ -161,16 +142,17 @@ async def _request(token: str, url: str, params: dict) -> tuple:
                     delay = _retry_delay(attempt, resp.headers.get("Retry-After"))
                     if delay is None:
                         if resp.status == 429:
-                            _quota_blocked_until = _next_midnight()
-                            # File write must not run on the event loop.
-                            await asyncio.to_thread(Datadis.persist_quota_state)
-                            _LOGGER.warning(
-                                "Datadis: repeated 429 without Retry-After — "
-                                "assuming daily quota exhausted until %s",
-                                datetime.datetime.fromtimestamp(
-                                    _quota_blocked_until, MADRID_TZ
-                                ).isoformat(),
-                            )
+                            if quota is not None:
+                                quota.set_quota_blocked_until(_next_midnight())
+                                # File write must not run on the event loop.
+                                await asyncio.to_thread(quota.persist_quota_state)
+                                _LOGGER.warning(
+                                    "Datadis: repeated 429 without Retry-After — "
+                                    "assuming daily quota exhausted until %s",
+                                    datetime.datetime.fromtimestamp(
+                                        quota.quota_blocked_until(), MADRID_TZ
+                                    ).isoformat(),
+                                )
                         else:
                             _LOGGER.warning(
                                 "Datadis %s → %s after %d retries", url, resp.status, attempt
@@ -202,7 +184,7 @@ async def _request(token: str, url: str, params: dict) -> tuple:
             attempt += 1
 
 
-async def async_login(username: str, password: str) -> str | None:
+async def async_login(session: aiohttp.ClientSession, username: str, password: str) -> str | None:
     """POST credentials to Datadis and return the Bearer token, or None on failure.
 
     The endpoint is expected to return the raw token as text. A 200 whose body
@@ -212,7 +194,6 @@ async def async_login(username: str, password: str) -> str | None:
     attempt = 0
     while True:
         try:
-            session = await _get_session()
             async with session.post(_URL_TOKEN, data={"username": username, "password": password}) as resp:
                 if resp.status == 200:
                     body = (await resp.text()).strip()
@@ -243,13 +224,15 @@ async def async_login(username: str, password: str) -> str | None:
             attempt += 1
 
 
-async def async_get_supplies(token: str, authorized_nif: str | None = None) -> list[dict]:
+async def async_get_supplies(
+    session: aiohttp.ClientSession, token: str, authorized_nif: str | None = None
+) -> list[dict]:
     """Return a list of supply points for the authenticated user."""
     params = {}
     if authorized_nif:
         params["authorizedNif"] = authorized_nif
 
-    data, _ = await _request(token, _URL_SUPPLIES, params)
+    data, _ = await _request(session, token, _URL_SUPPLIES, params)
     if not data:
         return []
 
@@ -282,6 +265,7 @@ async def async_get_supplies(token: str, authorized_nif: str | None = None) -> l
 
 
 async def async_get_contract_detail(
+    session: aiohttp.ClientSession,
     token: str,
     cups: str,
     distributor_code: str,
@@ -292,7 +276,7 @@ async def async_get_contract_detail(
     if authorized_nif:
         params["authorizedNif"] = authorized_nif
 
-    data, _ = await _request(token, _URL_CONTRACT, params)
+    data, _ = await _request(session, token, _URL_CONTRACT, params)
     if not data:
         return None
 
@@ -312,28 +296,66 @@ async def async_get_contract_detail(
 
 
 class Datadis:
-    """Runtime state for the Datadis connection (set once per HA entry load)."""
+    """Instance state and API client for a single Datadis supply point."""
 
-    username: str = None
-    password: str = None
-    cups: str = None
-    distributor_code: str = None
-    point_type: int = None
-    authorized_nif: str = None
-    _token: str = None
-    # Last fetch health signal for the repair flows: None (healthy),
-    # "auth" (login/token rejected), "quota" (daily quota exhausted),
-    # "network" (endpoint unreachable / repeated server errors).
-    last_error: str | None = None
+    def __init__(
+        self,
+        hass,
+        user_files_path: str,
+        username: str | None,
+        password: str | None,
+        cups: str | None,
+        distributor_code: str | int | None,
+        point_type: int | str | None,
+        authorized_nif: str | None = None,
+        session: aiohttp.ClientSession | None = None,
+    ) -> None:
+        self.hass = hass
+        self.user_files_path: str = user_files_path
+        self.username: str | None = username
+        self.password: str | None = password
+        self.cups: str | None = cups
+        self.distributor_code: str | None = (
+            str(distributor_code) if distributor_code is not None else None
+        )
+        self.point_type: int | None = int(point_type) if point_type is not None else None
+        self.authorized_nif: str | None = authorized_nif
+        self._session: aiohttp.ClientSession | None = session
+        self._owns_session: bool = session is None
+        self._token: str | None = None
+        # Last fetch health signal for the repair flows: None (healthy),
+        # "auth" (login/token rejected), "quota" (daily quota exhausted),
+        # "network" (endpoint unreachable / repeated server errors).
+        self.last_error: str | None = None
+        self._quota_blocked_until: float = 0.0
 
-    user_files_path: str = ""
+    async def _ensure_session(self) -> aiohttp.ClientSession:
+        """Return the active ClientSession, creating one via HA if needed."""
+        if self._session is None or getattr(self._session, "closed", False):
+            self._session = async_create_clientsession(
+                self.hass,
+                timeout=_TIMEOUT,
+                cookie_jar=aiohttp.CookieJar(unsafe=True),
+            )
+            self._owns_session = True
+        return self._session
 
-    @staticmethod
-    def _quota_state_path() -> str:
-        return f"{Datadis.user_files_path}/datadis_quota_state.json"
+    def quota_blocked_until(self) -> float:
+        """Unix timestamp until which Datadis requests are short-circuited (0 = none).
 
-    @staticmethod
-    def persist_quota_state() -> None:
+        Exposed for diagnostics: the quota window survives restarts, so support
+        needs to know whether an "empty" import is really a 429 hold-off.
+        """
+        return self._quota_blocked_until
+
+    def set_quota_blocked_until(self, blocked_until: float) -> None:
+        """Record the daily quota hold-off window for this entry."""
+        self._quota_blocked_until = blocked_until
+
+    def _quota_state_path(self) -> str:
+        return f"{self.user_files_path}/datadis_quota_state.json"
+
+    def persist_quota_state(self) -> None:
         """Persist the quota window so restarts/reloads don't re-burn quota.
 
         Blocking on purpose: callers run it off the event loop
@@ -341,120 +363,110 @@ class Datadis:
         crash mid-write cannot leave a truncated JSON that load_quota_state
         would silently ignore.
         """
-        global _quota_blocked_until
-        if not Datadis.user_files_path:
+        if not self.user_files_path:
             return
-        path = Datadis._quota_state_path()
+        path = self._quota_state_path()
         tmp_path = f"{path}.tmp"
         try:
             with open(tmp_path, "w") as f:
-                json.dump({"blocked_until": _quota_blocked_until}, f)
+                json.dump({"blocked_until": self._quota_blocked_until}, f)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, path)
         except OSError as err:
             _LOGGER.debug("Datadis: could not persist quota state: %s", err)
 
-    @staticmethod
-    def load_quota_state() -> None:
+    def load_quota_state(self) -> None:
         """Restore the quota window after a restart/reload."""
-        global _quota_blocked_until
-        if not Datadis.user_files_path:
+        if not self.user_files_path:
             return
         try:
-            with open(Datadis._quota_state_path()) as f:
-                _quota_blocked_until = float(json.load(f).get("blocked_until", 0.0))
+            with open(self._quota_state_path()) as f:
+                self._quota_blocked_until = float(json.load(f).get("blocked_until", 0.0))
         except (OSError, ValueError):
             pass
-        if time.time() < _quota_blocked_until:
+        if time.time() < self._quota_blocked_until:
             _LOGGER.info(
                 "Datadis: quota window restored, requests skipped until %s",
-                datetime.datetime.fromtimestamp(_quota_blocked_until, MADRID_TZ).isoformat(),
+                datetime.datetime.fromtimestamp(self._quota_blocked_until, MADRID_TZ).isoformat(),
             )
 
-    @staticmethod
-    def setup(username, password, cups, distributor_code, point_type, authorized_nif=None):
-        Datadis.username = username
-        Datadis.password = password
-        Datadis.cups = cups
-        Datadis.distributor_code = str(distributor_code)
-        Datadis.point_type = int(point_type)
-        Datadis.authorized_nif = authorized_nif
-        Datadis._token = None
-        Datadis.last_error = None
+    async def _request(self, token: str, url: str, params: dict) -> tuple:
+        """Authenticated GET bound to this entry's session and quota window."""
+        session = await self._ensure_session()
+        return await _request(session, token, url, params, quota=self)
 
-    @staticmethod
-    async def _ensure_token() -> bool:
-        if time.time() < _quota_blocked_until:
+    async def _ensure_token(self) -> bool:
+        if time.time() < self._quota_blocked_until:
             _LOGGER.debug("Datadis: quota window active, skipping login")
             return False
-        if Datadis._token:
+        if self._token:
             return True
-        token = await async_login(Datadis.username, Datadis.password)
+        session = await self._ensure_session()
+        token = await async_login(session, self.username, self.password)
         if token:
-            Datadis._token = token
+            self._token = token
             return True
         return False
 
-    @staticmethod
-    async def consumptions(start_date: datetime.date, end_date: datetime.date) -> dict:
+    async def consumptions(self, start_date: datetime.date, end_date: datetime.date) -> dict:
         """Fetch hourly consumption from Datadis for the given date range.
 
         Returns {unix_timestamp: {'value': kwh, 'reading_type': 'R'|'E'}}
         Compatible with pvpc_energy coordinator interface.
         Timestamps are local (Madrid) Unix epoch.
-        Sets Datadis.last_error for the integration's repair issues.
+        Sets self.last_error for the integration's repair issues.
         """
-        if not all([Datadis.cups, Datadis.distributor_code, Datadis.point_type]):
-            _LOGGER.error("Datadis not configured — call Datadis.setup() first")
+        if not all([self.cups, self.distributor_code, self.point_type]):
+            _LOGGER.error("Datadis not configured — missing cups/distributor_code/point_type")
             return {}
 
         # The daily quota window is not an authentication failure: reporting
         # "auth" here made Repairs ask for a new password while the stored
         # credentials were fine.
-        if time.time() < _quota_blocked_until:
+        if time.time() < self._quota_blocked_until:
             _LOGGER.debug("Datadis: daily quota window active, skipping consumption fetch")
-            Datadis.last_error = "quota"
+            self.last_error = "quota"
             return {}
 
-        if not await Datadis._ensure_token():
-            Datadis.last_error = "auth"
+        if not await self._ensure_token():
+            self.last_error = "auth"
             return {}
 
         params = {
-            "cups": Datadis.cups,
-            "distributorCode": Datadis.distributor_code,
+            "cups": self.cups,
+            "distributorCode": self.distributor_code,
             "startDate": start_date.strftime("%Y/%m"),
             "endDate": end_date.strftime("%Y/%m"),
             "measurementType": "0",  # 0 = hourly
-            "pointType": str(Datadis.point_type),
+            "pointType": str(self.point_type),
         }
-        if Datadis.authorized_nif:
-            params["authorizedNif"] = Datadis.authorized_nif
+        if self.authorized_nif:
+            params["authorizedNif"] = self.authorized_nif
 
-        data, status = await _request(Datadis._token, _URL_CONSUMPTION, params)
+        data, status = await self._request(self._token, _URL_CONSUMPTION, params)
 
         # On 401 the token may have expired — refresh once (not on 429 rate-limit)
         if data is None and status == 401:
-            Datadis._token = None
-            if not await Datadis._ensure_token():
-                Datadis.last_error = "auth"
+            self._token = None
+            if not await self._ensure_token():
+                self.last_error = "auth"
                 return {}
-            data, status = await _request(Datadis._token, _URL_CONSUMPTION, params)
+            data, status = await self._request(self._token, _URL_CONSUMPTION, params)
 
         if not data:
             if data is None:
                 # empty-but-successful payloads parse to {} (legitimately empty
                 # range); only a failed request is an error signal
                 if status == 429:
-                    Datadis.last_error = "quota"
+                    self.last_error = "quota"
                 elif status is None or (status and status >= 500):
-                    Datadis.last_error = "network"
+                    self.last_error = "network"
                 else:
-                    Datadis.last_error = None
+                    self.last_error = None
             return {}
 
-        Datadis.last_error = None
+        self.last_error = None
         records = data if isinstance(data, list) else data.get("timeCurve", []) if isinstance(data, dict) else []
         if not isinstance(records, list):
             _LOGGER.warning("Datadis consumptions: unexpected payload type %s", type(records).__name__)
@@ -500,3 +512,9 @@ class Datadis:
             "Datadis: fetched %d consumption records (%s → %s)", len(result), start_date, end_date
         )
         return result
+
+    async def close(self) -> None:
+        """Close the client session if owned by this instance."""
+        if self._owns_session and self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None

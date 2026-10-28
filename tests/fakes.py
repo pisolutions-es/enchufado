@@ -1,11 +1,11 @@
 """Fake aiohttp plumbing for offline tests.
 
-All HTTP in the integration goes through aiohttp.ClientSession; tests install
-`install_fake_session` to route requests deterministically. Mocking at this
-seam keeps tests valid when the client layer changes (shared session, retries).
+All HTTP in the integration goes through HA client sessions; tests install
+`install_fake_session` or `patch_clientsession` to route requests deterministically.
 """
+import os
 import re
-from typing import Any, Callable
+from typing import Any
 
 import aiohttp
 
@@ -49,6 +49,7 @@ class FakeSession:
         self._routes = routes
         self.calls = calls
         self._closed = closed if closed is not None else []
+        self._manager: Any = None
 
     def _match(self, method: str, url: str, params: dict | None, **kwargs):
         self.calls.append(
@@ -89,7 +90,7 @@ class FakeSession:
 
 
 class FakeSessionManager:
-    """Replacement for aiohttp.ClientSession(...) call — returns a FakeSession."""
+    """Replacement for session factory call — returns a FakeSession."""
 
     def __init__(self, session: FakeSession):
         self._session = session
@@ -103,18 +104,45 @@ class FakeSessionManager:
         return self._session
 
 
+def use_data_path(coordinator, path) -> None:
+    """Point a coordinator at an isolated flat data directory (tests only).
+
+    Production keeps one directory per entry (<config>/enchufado/<entry_id>),
+    so the three derived paths must move together: changing user_files_path
+    alone would leave the CSV reads and writes pointing at different files.
+    """
+    path = str(path)
+    coordinator.user_files_path = path
+    coordinator.energy_file = os.path.join(path, "energy_data.csv")
+    coordinator.billing_periods_file = os.path.join(path, "billing_periods.csv")
+    coordinator.datadis.user_files_path = path
+
+
 def route(method: str, url_pattern: str, handler) -> dict:
     """One routing rule: handler is a FakeResponse or a callable(request)->FakeResponse."""
     return {"method": method, "url": url_pattern, "handler": handler}
 
 
+def patch_clientsession(monkeypatch, session) -> None:
+    """Replace async_create_clientsession (and async_get_clientsession) with session."""
+    from custom_components.enchufado import config_flow, coordinator, datadis, ree
+
+    factory = getattr(session, "_manager", None) or (lambda *args, **kwargs: session)
+    monkeypatch.setattr(coordinator, "async_create_clientsession", factory)
+    monkeypatch.setattr(datadis, "async_create_clientsession", factory)
+    monkeypatch.setattr(ree, "async_create_clientsession", factory)
+    monkeypatch.setattr(config_flow, "async_get_clientsession", lambda *args, **kwargs: session)
+
+
 def install_fake_session(monkeypatch, routes: list) -> dict:
-    """Patch aiohttp.ClientSession with a router. Returns {'calls': [...], 'manager': ...}."""
+    """Patch session factories with a router. Returns {'calls': [...], 'manager': ...}."""
     calls: list = []
     closed: list = []
     session = FakeSession(routes, calls, closed)
     manager = FakeSessionManager(session)
+    session._manager = manager
     monkeypatch.setattr(aiohttp, "ClientSession", manager)
+    patch_clientsession(monkeypatch, session)
     return {"calls": calls, "session": session, "manager": manager, "closed": closed}
 
 

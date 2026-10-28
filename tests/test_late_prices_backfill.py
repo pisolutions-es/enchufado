@@ -7,15 +7,15 @@ rows were never recomputed. The coordinator must detect prices backfilled for
 already-published hours and rebuild the series.
 """
 import datetime
+import types
 
 import pytest
 
 from custom_components.enchufado import coordinator as coord_mod
 from custom_components.enchufado.coordinator import EnchufadoCoordinator as C
-from custom_components.enchufado.datadis import Datadis
 from custom_components.enchufado.util import madrid_timestamp
 
-from fakes import fake_recorder_hass_data
+from fakes import FakeSession, fake_recorder_hass_data, use_data_path
 
 pytestmark = pytest.mark.timeout(60)
 
@@ -31,8 +31,6 @@ class FakeHass:
     """Executor jobs run inline; recorder helpers resolve to a fake instance."""
 
     def __init__(self, path):
-        import types
-
         self.config = types.SimpleNamespace(path=lambda *_a: path)
         self.external_stats = []
         self.data = fake_recorder_hass_data(self)
@@ -64,15 +62,23 @@ def _last_ts():
 
 
 def _prepare(tmp_path, consumptions):
-    C.user_files_path = str(tmp_path)
-    C.energy_file = str(tmp_path / "energy_data.csv")
-    C.billing_periods_file = str(tmp_path / "billing_periods.csv")
-    C.esios_token = "tok"
-    C._write_energy_file(C.energy_file, consumptions, {})
-    return FakeHass(str(tmp_path))
+    hass = FakeHass(str(tmp_path))
+    config = {
+        "datadis_user": "u",
+        "datadis_password": "p",
+        "cups": "CUPS",
+        "distributor_code": "2",
+        "point_type": 1,
+        "esios_token": "tok",
+    }
+    entry = types.SimpleNamespace(entry_id="test_entry")
+    coord = C(hass, entry, config, session=FakeSession([], []))
+    use_data_path(coord, tmp_path)
+    C._write_energy_file(coord.energy_file, consumptions, {})
+    return hass, coord
 
 
-def _stub_cycle(monkeypatch, hass, prices_update):
+def _stub_cycle(monkeypatch, hass, coord, prices_update):
     """Stub everything import_energy_data touches except the stats decision."""
     calls = {"create_args": None}
 
@@ -82,13 +88,13 @@ def _stub_cycle(monkeypatch, hass, prices_update):
     async def fake_get_data(_getter, _start, _end, data, _days, _force=False):
         data.update(prices_update)
 
-    async def fake_periods(_hass, _consumptions):
+    async def fake_periods(_consumptions):
         return []
 
     async def fake_bills(*_a, **_k):
         return None
 
-    async def fake_repairs(_hass):
+    async def fake_repairs(*_a, **_k):
         return None
 
     def fake_last_stat(*_a):
@@ -106,10 +112,10 @@ def _stub_cycle(monkeypatch, hass, prices_update):
         calls["create_args"] = (last_ts, total_c, total_cost)
         return orig_create(last_ts, consumptions, prices, total_c, total_cost)
 
-    monkeypatch.setattr(Datadis, "consumptions", staticmethod(fake_datadis))
+    monkeypatch.setattr(coord.datadis, "consumptions", fake_datadis)
     monkeypatch.setattr(C, "get_data", staticmethod(fake_get_data))
-    monkeypatch.setattr(C, "get_billing_periods", staticmethod(fake_periods))
-    monkeypatch.setattr(C, "calculate_bills", staticmethod(fake_bills))
+    monkeypatch.setattr(coord, "get_billing_periods", fake_periods)
+    monkeypatch.setattr(coord, "calculate_bills", fake_bills)
     monkeypatch.setattr(C, "create_statistics", staticmethod(spy))
     monkeypatch.setattr(coord_mod, "async_manage_repairs", fake_repairs)
     monkeypatch.setattr(coord_mod, "get_last_statistics", fake_last_stat)
@@ -125,11 +131,11 @@ def _stub_cycle(monkeypatch, hass, prices_update):
 async def test_late_prices_trigger_full_rebuild(monkeypatch, tmp_path):
     """Prices for hours already published must force a rebuild from zero."""
     consumptions = {**_day(DAY1), **_day(DAY2)}
-    hass = _prepare(tmp_path, consumptions)
+    hass, coord = _prepare(tmp_path, consumptions)
     # ESIOS now returns prices for the SAME hours that were published at 0 €.
-    calls = _stub_cycle(monkeypatch, hass, _prices(DAY1) | _prices(DAY2))
+    calls = _stub_cycle(monkeypatch, hass, coord, _prices(DAY1) | _prices(DAY2))
 
-    await C.import_energy_data(hass)
+    await coord.import_energy_data()
 
     assert calls["create_args"] == (0, 0, 0), "cost rows were not rebuilt"
 
@@ -137,10 +143,10 @@ async def test_late_prices_trigger_full_rebuild(monkeypatch, tmp_path):
 async def test_prices_only_for_new_hours_resume_incrementally(monkeypatch, tmp_path):
     """Prices strictly after the last published hour keep the resume path."""
     consumptions = {**_day(DAY1), **_day(DAY2)}
-    hass = _prepare(tmp_path, consumptions)
-    calls = _stub_cycle(monkeypatch, hass, _prices(DAY3))
+    hass, coord = _prepare(tmp_path, consumptions)
+    calls = _stub_cycle(monkeypatch, hass, coord, _prices(DAY3))
 
-    await C.import_energy_data(hass)
+    await coord.import_energy_data()
 
     assert calls["create_args"] is not None
     assert calls["create_args"][0] == _last_ts(), "resume point was not reused"

@@ -7,11 +7,11 @@ dropped before anything is logged.
 import logging
 import types
 
-import pytest
-
 from custom_components.enchufado import datadis
 from custom_components.enchufado.coordinator import EnchufadoCoordinator
 from custom_components.enchufado.util import mask_cups
+
+from fakes import FakeSession
 
 CUPS = "ES0021000012345678AB"
 ZIP = "28001"
@@ -45,7 +45,12 @@ def test_set_config_debug_log_redacts_personal_data(caplog):
     """The set_config dump must not contain the CUPS, NIF, zip, user or tokens."""
     caplog.set_level(logging.DEBUG, logger="custom_components.enchufado.coordinator")
 
-    EnchufadoCoordinator.set_config(_config(), FakeHass("/tmp/enchufado-privacy"))
+    EnchufadoCoordinator(
+        FakeHass("/tmp/enchufado-privacy"),
+        None,
+        _config(),
+        session=FakeSession([], []),
+    )
 
     text = "\n".join(r.getMessage() for r in caplog.records)
     assert text, "expected a debug dump"
