@@ -12,7 +12,7 @@ import os
 import pytest
 
 from custom_components.enchufado.coordinator import EnchufadoCoordinator
-from custom_components.enchufado.util import madrid_timestamp
+from custom_components.enchufado.util import MADRID_TZ, madrid_timestamp
 
 
 class Boom:
@@ -126,3 +126,57 @@ def test_corrupted_price_only_drops_price(tmp_path):
     # field it belongs to.
     assert ts1 in consumptions
     assert ts1 not in prices
+
+
+def _day_rows(day, hours, value=0.5):
+    return {
+        madrid_timestamp(datetime.datetime(day.year, day.month, day.day, hour)): {
+            "value": value,
+            "reading_type": "R",
+        }
+        for hour in range(hours)
+    }
+
+
+def test_partial_last_day_is_dropped_so_it_gets_refetched(tmp_path):
+    """A distributor that published only part of the last day must not be
+    accepted as complete: the next import resumed at last_day + 1 and the
+    missing hours were lost forever."""
+    day1 = datetime.date(2026, 3, 1)
+    day2 = datetime.date(2026, 3, 2)
+    consumptions = {**_day_rows(day1, 24), **_day_rows(day2, 14)}
+    path = _write(tmp_path, consumptions, {})
+
+    read, _ = EnchufadoCoordinator._read_energy_file(str(path), day1)
+
+    assert all(
+        datetime.datetime.fromtimestamp(t, MADRID_TZ).date() == day1 for t in read
+    ), "the partial last day should have been dropped"
+
+
+def test_complete_last_day_is_kept(tmp_path):
+    day1 = datetime.date(2026, 3, 1)
+    day2 = datetime.date(2026, 3, 2)
+    consumptions = {**_day_rows(day1, 24), **_day_rows(day2, 24)}
+    path = _write(tmp_path, consumptions, {})
+
+    read, _ = EnchufadoCoordinator._read_energy_file(str(path), day1)
+
+    assert len(read) == 48
+
+
+def test_dst_fall_back_day_with_25_hours_is_kept(tmp_path):
+    """25 October 2026 is a 25-hour day in Europe/Madrid; it is complete."""
+    day1 = datetime.date(2026, 10, 24)
+    day2 = datetime.date(2026, 10, 25)
+    start = madrid_timestamp(day1)
+    consumptions = {start + i * 3600: {"value": 0.5, "reading_type": "R"} for i in range(24)}
+    day2_start = madrid_timestamp(day2)
+    consumptions.update(
+        {day2_start + i * 3600: {"value": 0.5, "reading_type": "R"} for i in range(25)}
+    )
+    path = _write(tmp_path, consumptions, {})
+
+    read, _ = EnchufadoCoordinator._read_energy_file(str(path), day1)
+
+    assert len(read) == 49

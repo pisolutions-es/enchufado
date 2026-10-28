@@ -432,6 +432,25 @@ class EnchufadoCoordinator:
                         if datetime.datetime.fromtimestamp(t, MADRID_TZ).date() < previous_day
                     }
                     break
+            else:
+                # The completeness check above only runs when the day changes,
+                # so the LAST day of the file was never validated: a day left
+                # partial by the distributor (e.g. published only up to 14:00)
+                # was accepted as complete, and the next import resumed at
+                # last_day + 1, leaving those hours missing forever.
+                if previous_day >= start_date and hours not in (23, 24, 25):
+                    _LOGGER.info(
+                        "%s: last stored day %s has %d hours — dropping it so the "
+                        "next import re-fetches the missing ones",
+                        file_path,
+                        previous_day,
+                        hours,
+                    )
+                    consumptions = {
+                        t: consumptions[t]
+                        for t in timestamps
+                        if datetime.datetime.fromtimestamp(t, MADRID_TZ).date() < previous_day
+                    }
 
         return consumptions, prices
 
