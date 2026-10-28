@@ -2,6 +2,7 @@
 
 Derived from pvpc_energy by yinyang17 (https://github.com/yinyang17/pvpc_energy).
 """
+import asyncio
 import datetime
 import math
 import aiohttp
@@ -11,7 +12,15 @@ _LOGGER = logging.getLogger(__name__)
 
 _TIMEOUT = aiohttp.ClientTimeout(total=60, connect=15)
 
+_MAX_ATTEMPTS = 3  # total attempts for transient failures (5xx/429/network)
+_BACKOFF_BASE = 2.0  # seconds; doubled per attempt
+
 _session: aiohttp.ClientSession | None = None
+
+
+async def _sleep(seconds: float) -> None:
+    """Wait helper; tests patch this indirection instead of asyncio.sleep."""
+    await asyncio.sleep(seconds)
 
 
 async def _get_session() -> aiohttp.ClientSession:
@@ -60,23 +69,51 @@ class REE:
             end_date=end_date.strftime("%Y-%m-%dT23%%3A00%%3A00"),
         )
         response = None
-        try:
-            session = await _get_session()
-            async with session.get(url, headers=REE._headers(token), timeout=_TIMEOUT) as resp:
-                if resp.status == 200:
-                    try:
-                        response = await resp.json(content_type=None)
-                    except ValueError:
-                        _LOGGER.warning("REE.pvpc: 200 with non-JSON body")
+        attempt = 0
+        while True:
+            try:
+                session = await _get_session()
+                async with session.get(url, headers=REE._headers(token), timeout=_TIMEOUT) as resp:
+                    if resp.status == 200:
+                        try:
+                            response = await resp.json(content_type=None)
+                        except ValueError:
+                            _LOGGER.warning("REE.pvpc: 200 with non-JSON body")
+                            return None
+                        break
+                    if resp.status in (401, 403):
+                        # Token rejected: deterministic, retrying only burns time.
+                        _LOGGER.warning("REE.pvpc: unexpected status %s", resp.status)
+                        REE.last_error = "auth"
                         return None
-                else:
+                    # 429/5xx are transient: ESIOS returns occasional 503s and
+                    # a single failure used to abort the whole 28-day chunk
+                    # loop, so no price was imported until the next day.
+                    if attempt + 1 < _MAX_ATTEMPTS and (resp.status == 429 or resp.status >= 500):
+                        delay = _BACKOFF_BASE * (2 ** attempt)
+                        _LOGGER.debug(
+                            "REE.pvpc: status %s, retrying in %.0fs (attempt %d/%d)",
+                            resp.status, delay, attempt + 1, _MAX_ATTEMPTS,
+                        )
+                        await _sleep(delay)
+                        attempt += 1
+                        continue
                     _LOGGER.warning("REE.pvpc: unexpected status %s", resp.status)
-                    REE.last_error = "auth" if resp.status in (401, 403) else "network"
+                    REE.last_error = "network"
                     return None
-        except (aiohttp.ClientError, TimeoutError) as err:
-            _LOGGER.warning("REE.pvpc request failed: %s", err)
-            REE.last_error = "network"
-            return None
+            except (aiohttp.ClientError, TimeoutError) as err:
+                if attempt + 1 < _MAX_ATTEMPTS:
+                    delay = _BACKOFF_BASE * (2 ** attempt)
+                    _LOGGER.debug(
+                        "REE.pvpc request failed (%s: %s), retrying in %.0fs",
+                        type(err).__name__, err, delay,
+                    )
+                    await _sleep(delay)
+                    attempt += 1
+                    continue
+                _LOGGER.warning("REE.pvpc request failed: %s: %s", type(err).__name__, err)
+                REE.last_error = "network"
+                return None
 
         values = response.get("indicator", {}).get("values") if isinstance(response, dict) else None
         if values is None:
