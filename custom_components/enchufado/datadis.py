@@ -106,6 +106,15 @@ async def close_session() -> None:
     _session = None
 
 
+def quota_blocked_until() -> float:
+    """Unix timestamp until which Datadis requests are short-circuited (0 = none).
+
+    Exposed for diagnostics: the quota window survives restarts, so support
+    needs to know whether an "empty" import is really a 429 hold-off.
+    """
+    return _quota_blocked_until
+
+
 def _redact(text: str) -> str:
     """Strip query strings from URLs embedded in error/exception text.
 
