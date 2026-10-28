@@ -8,6 +8,7 @@ import datetime
 import json
 import logging
 import math
+import os
 import random
 import time
 
@@ -141,7 +142,8 @@ async def _request(token: str, url: str, params: dict) -> tuple:
                     if delay is None:
                         if resp.status == 429:
                             _quota_blocked_until = _next_midnight()
-                            Datadis.persist_quota_state()
+                            # File write must not run on the event loop.
+                            await asyncio.to_thread(Datadis.persist_quota_state)
                             _LOGGER.warning(
                                 "Datadis: repeated 429 without Retry-After — "
                                 "assuming daily quota exhausted until %s",
@@ -307,13 +309,24 @@ class Datadis:
 
     @staticmethod
     def persist_quota_state() -> None:
-        """Persist the quota window so restarts/reloads don't re-burn quota."""
+        """Persist the quota window so restarts/reloads don't re-burn quota.
+
+        Blocking on purpose: callers run it off the event loop
+        (``asyncio.to_thread``). The write is atomic (tmp + replace) so a
+        crash mid-write cannot leave a truncated JSON that load_quota_state
+        would silently ignore.
+        """
         global _quota_blocked_until
         if not Datadis.user_files_path:
             return
+        path = Datadis._quota_state_path()
+        tmp_path = f"{path}.tmp"
         try:
-            with open(Datadis._quota_state_path(), "w") as f:
+            with open(tmp_path, "w") as f:
                 json.dump({"blocked_until": _quota_blocked_until}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
         except OSError as err:
             _LOGGER.debug("Datadis: could not persist quota state: %s", err)
 

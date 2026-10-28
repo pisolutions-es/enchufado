@@ -236,3 +236,30 @@ async def test_close_session_recreates_next_time(monkeypatch):
     assert fake["closed"]  # underlying session was closed
     await Datadis.consumptions(d, d)
     assert fake["manager"].created == 2  # fresh session after close
+
+
+def test_quota_state_persists_atomically_and_reloads(tmp_path, monkeypatch):
+    """The quota window must survive a restart, and never be half-written."""
+    monkeypatch.setattr(Datadis, "user_files_path", str(tmp_path))
+    datadis._quota_blocked_until = 1_900_000_000.0
+
+    Datadis.persist_quota_state()
+
+    state = tmp_path / "datadis_quota_state.json"
+    assert state.exists()
+    assert not (tmp_path / "datadis_quota_state.json.tmp").exists()  # no leftovers
+
+    datadis._quota_blocked_until = 0.0
+    Datadis.load_quota_state()
+    assert datadis._quota_blocked_until == 1_900_000_000.0
+
+
+def test_quota_state_corrupt_file_is_ignored(tmp_path, monkeypatch):
+    """A truncated JSON must not raise nor poison the window."""
+    monkeypatch.setattr(Datadis, "user_files_path", str(tmp_path))
+    (tmp_path / "datadis_quota_state.json").write_text("{not json")
+    datadis._quota_blocked_until = 0.0
+
+    Datadis.load_quota_state()
+
+    assert datadis._quota_blocked_until == 0.0

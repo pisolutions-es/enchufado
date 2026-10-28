@@ -11,7 +11,7 @@ from homeassistant.helpers.event import async_track_time_change
 from .cnmc import close_session as close_cnmc_session
 from .const import DOMAIN
 from .coordinator import EnchufadoCoordinator
-from .datadis import close_session as close_datadis_session
+from .datadis import Datadis, close_session as close_datadis_session
 from .ree import close_session as close_ree_session
 from .repairs import async_clear_repairs
 
@@ -45,6 +45,10 @@ async def async_setup_entry(hass, entry) -> bool:
 def _ensure_data_dir():
     if not exists(EnchufadoCoordinator.user_files_path):
         makedirs(EnchufadoCoordinator.user_files_path)
+    # Restore the persisted quota window here: this runs in the executor, so
+    # the file read stays off the event loop (HA's blocking-call detector
+    # flags open() on the loop) and only after the directory exists.
+    Datadis.load_quota_state()
 
 
 def _import_task(hass, entry, force: bool = False) -> None:
