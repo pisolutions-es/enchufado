@@ -116,6 +116,26 @@ def test_legacy_data_files_are_adopted_by_the_entry(hass, tmp_path):
     assert (data_path / ENERGY_FILENAME).exists()
 
 
+def test_legacy_adoption_failure_is_non_fatal(hass, tmp_path, monkeypatch, caplog):
+    """A permission error moving legacy files must not abort entry setup."""
+    base = tmp_path
+    data_path = tmp_path / "entry1"
+    (base / ENERGY_FILENAME).write_text("date,timestamp,consumption,price,reading_type\n")
+    datadis = datadis_mod.Datadis(
+        hass, str(data_path), "u", "p", "CUPS", "2", 1, session=FakeSession([], [])
+    )
+
+    def boom(_src, _dst):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr("custom_components.enchufado.os.replace", boom)
+
+    _prepare_data_dir(str(base), str(data_path), datadis)
+
+    assert (base / ENERGY_FILENAME).exists()
+    assert any("could not adopt" in r.getMessage() for r in caplog.records)
+
+
 async def test_two_entries_get_their_own_session_and_services_survive(
     recorder_mock, hass, monkeypatch
 ):
