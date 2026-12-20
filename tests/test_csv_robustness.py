@@ -180,3 +180,40 @@ def test_dst_fall_back_day_with_25_hours_is_kept(tmp_path):
     read, _ = EnchufadoCoordinator._read_energy_file(str(path), day1)
 
     assert len(read) == 49
+
+
+def test_normal_day_with_23_hours_is_dropped(tmp_path):
+    """23 h is only complete on the spring-forward DST day."""
+    day = datetime.date(2026, 3, 10)
+    consumptions = _day_rows(day, 23)
+    path = _write(tmp_path, consumptions, {})
+
+    read, _ = EnchufadoCoordinator._read_energy_file(str(path), day)
+
+    assert read == {}
+
+
+def test_spring_forward_day_with_23_hours_is_kept(tmp_path):
+    day = datetime.date(2026, 3, 29)
+    start = madrid_timestamp(day)
+    consumptions = {
+        start + i * 3600: {"value": 0.5, "reading_type": "R"} for i in range(23)
+    }
+    path = _write(tmp_path, consumptions, {})
+
+    read, _ = EnchufadoCoordinator._read_energy_file(str(path), day)
+
+    assert len(read) == 23
+
+
+def test_fall_back_day_missing_its_duplicated_hour_is_dropped(tmp_path):
+    day = datetime.date(2026, 10, 25)
+    start = madrid_timestamp(day)
+    consumptions = {
+        start + i * 3600: {"value": 0.5, "reading_type": "R"} for i in range(24)
+    }
+    path = _write(tmp_path, consumptions, {})
+
+    read, _ = EnchufadoCoordinator._read_energy_file(str(path), day)
+
+    assert read == {}

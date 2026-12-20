@@ -50,3 +50,10 @@ def test_madrid_timestamp_stable_under_utc_host():
         else:
             os.environ["TZ"] = saved
         time.tzset()
+
+
+def test_madrid_timestamp_converts_aware_datetimes():
+    """An aware datetime must be converted, not relabeled as Madrid time."""
+    utc = datetime.datetime(2026, 7, 1, 12, tzinfo=datetime.UTC)
+    assert madrid_timestamp(utc) == int(utc.timestamp())
+    assert madrid_timestamp(utc) != madrid_timestamp(datetime.datetime(2026, 7, 1, 12))

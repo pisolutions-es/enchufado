@@ -10,7 +10,7 @@ import re
 
 import aiohttp
 
-from .util import MADRID_TZ, madrid_timestamp, mask_cups as _mask_cups
+from .util import MADRID_TZ, madrid_timestamp, mask_cups as _mask_cups, redact_url
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -73,9 +73,11 @@ async def calculate_bill(
     if billing_period["start_date"] != first_day or billing_period["end_date"] != last_day:
         return billing_period, None
 
-    # Check for gaps > 2 hours
+    # Check for gaps > 1 hour: the curve must be hourly and contiguous. A
+    # 2-hour gap (one missing hour) used to pass the old > 7200 check and
+    # produced a silently undercounted bill.
     for i in range(1, len(timestamps)):
-        if timestamps[i] - timestamps[i - 1] > 7200:
+        if timestamps[i] - timestamps[i - 1] > 3600:
             _LOGGER.info("CNMC: non-consecutive timestamps at %s", timestamps[i - 1])
             return billing_period, None
 
@@ -104,7 +106,15 @@ async def calculate_bill(
             json={"file": f"data:text/csv;base64,{encoded}"},
             timeout=_TIMEOUT,
         ) as resp:
+            upload_status = resp.status
             response_text = await resp.text()
+
+        if upload_status != 200:
+            _LOGGER.warning(
+                "CNMC: upload failed with status %s for %s",
+                upload_status, billing_period["start_date"],
+            )
+            return billing_period, csv_data
 
         if response_text.startswith(_MSG_OLD_FILE):
             _LOGGER.info("CNMC: period %s is too old for the API", billing_period["start_date"])
@@ -172,6 +182,10 @@ async def calculate_bill(
         else:
             _LOGGER.warning("CNMC: unexpected bill response for %s: %s", billing_period["start_date"], str(bill)[:200])
     except Exception as err:
-        _LOGGER.error("CNMC: request failed for %s: %s", billing_period["start_date"], err)
+        _LOGGER.error(
+            "CNMC: request failed for %s: %s",
+            billing_period["start_date"],
+            redact_url(err),
+        )
 
     return billing_period, csv_data

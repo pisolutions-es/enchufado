@@ -10,13 +10,12 @@ import logging
 import math
 import os
 import random
-import re
 import time
 
 import aiohttp
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
-from .util import MADRID_TZ, madrid_timestamp
+from .util import MADRID_TZ, madrid_timestamp, redact_url
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -60,9 +59,10 @@ def _as_float(value) -> float | None:
 def _next_midnight() -> float:
     """Unix timestamp of the next midnight in peninsular Spain (quota reset)."""
     now = datetime.datetime.now(MADRID_TZ)
+    next_day = now.date() + datetime.timedelta(days=1)
     return datetime.datetime(
-        now.year, now.month, now.day, tzinfo=MADRID_TZ
-    ).timestamp() + 86400
+        next_day.year, next_day.month, next_day.day, tzinfo=MADRID_TZ
+    ).timestamp()
 
 
 def _retry_delay(attempt: int, retry_after: str | None) -> float | None:
@@ -86,16 +86,6 @@ def _retry_delay(attempt: int, retry_after: str | None) -> float | None:
     if attempt >= _MAX_RETRIES:
         return None
     return min(60.0, _BACKOFF_BASE * (2**attempt)) * random.uniform(0.5, 1.5)
-
-
-def _redact(text: str) -> str:
-    """Strip query strings from URLs embedded in error/exception text.
-
-    aiohttp puts the full request URL in ClientError messages, and Datadis
-    carries the CUPS and the authorized NIF in the query string. Those
-    messages land in HA logs that users paste into public issues.
-    """
-    return re.sub(r"\?[^\s'\"]*", "?<redacted>", str(text))
 
 
 async def _request(
@@ -139,20 +129,24 @@ async def _request(
                         )
                         return None, 200
                 if resp.status == 429 or resp.status >= 500:
-                    delay = _retry_delay(attempt, resp.headers.get("Retry-After"))
+                    retry_after = resp.headers.get("Retry-After")
+                    delay = _retry_delay(attempt, retry_after)
                     if delay is None:
-                        if resp.status == 429:
-                            if quota is not None:
-                                quota.set_quota_blocked_until(_next_midnight())
-                                # File write must not run on the event loop.
-                                await asyncio.to_thread(quota.persist_quota_state)
-                                _LOGGER.warning(
-                                    "Datadis: repeated 429 without Retry-After — "
-                                    "assuming daily quota exhausted until %s",
-                                    datetime.datetime.fromtimestamp(
-                                        quota.quota_blocked_until(), MADRID_TZ
-                                    ).isoformat(),
-                                )
+                        # Only a repeated 429 WITHOUT Retry-After means the
+                        # daily quota is exhausted. If the server asked us to
+                        # retry later, locking requests until midnight would
+                        # skip the whole day for a transient rate limit.
+                        if resp.status == 429 and retry_after is None and quota is not None:
+                            quota.set_quota_blocked_until(_next_midnight())
+                            # File write must not run on the event loop.
+                            await asyncio.to_thread(quota.persist_quota_state)
+                            _LOGGER.warning(
+                                "Datadis: repeated 429 without Retry-After — "
+                                "assuming daily quota exhausted until %s",
+                                datetime.datetime.fromtimestamp(
+                                    quota.quota_blocked_until(), MADRID_TZ
+                                ).isoformat(),
+                            )
                         else:
                             _LOGGER.warning(
                                 "Datadis %s → %s after %d retries", url, resp.status, attempt
@@ -172,24 +166,28 @@ async def _request(
         except Exception as err:
             delay = _retry_delay(attempt, None)
             if delay is None:
-                _LOGGER.error("Datadis request failed: %s: %s", type(err).__name__, _redact(err))
+                _LOGGER.error("Datadis request failed: %s: %s", type(err).__name__, redact_url(err))
                 return None, None
             _LOGGER.debug(
                 "Datadis request failed (%s: %s), retrying in %.1fs",
                 type(err).__name__,
-                _redact(err),
+                redact_url(err),
                 delay,
             )
             await _sleep(delay)
             attempt += 1
 
 
-async def async_login(session: aiohttp.ClientSession, username: str, password: str) -> str | None:
-    """POST credentials to Datadis and return the Bearer token, or None on failure.
+async def _login_with_reason(
+    session: aiohttp.ClientSession, username: str, password: str
+) -> tuple[str | None, str | None]:
+    """POST credentials to Datadis; return (token, None) or (None, error_reason).
 
-    The endpoint is expected to return the raw token as text. A 200 whose body
-    looks like an HTML page (WAF/redirect interstitial) or is empty is treated
-    as a failure instead of storing garbage as the token.
+    The error reason mirrors the health signals used by the repair issues:
+    "auth" when Datadis rejects the credentials (401/403), "quota" for a
+    persistent 429 and "network" for connectivity failures, server errors or
+    an unexpected (HTML/empty) body. Distinguishing them keeps a network
+    outage from triggering a password reauthentication prompt.
     """
     attempt = 0
     while True:
@@ -202,8 +200,8 @@ async def async_login(session: aiohttp.ClientSession, username: str, password: s
                             "Datadis login returned an unexpected %d-byte body (looks like HTML, not a token)",
                             len(body),
                         )
-                        return None
-                    return body
+                        return None, "network"
+                    return body, None
                 text = await resp.text()
                 if resp.status >= 500 or resp.status == 429:
                     delay = _retry_delay(attempt, resp.headers.get("Retry-After"))
@@ -211,17 +209,32 @@ async def async_login(session: aiohttp.ClientSession, username: str, password: s
                         await _sleep(delay)
                         attempt += 1
                         continue
-                _LOGGER.error("Datadis login failed (%s): %s", resp.status, _redact(text[:200]))
-                return None
+                _LOGGER.error("Datadis login failed (%s): %s", resp.status, redact_url(text[:200]))
+                if resp.status in (401, 403):
+                    return None, "auth"
+                if resp.status == 429:
+                    return None, "quota"
+                return None, "network"
         except asyncio.CancelledError:
             raise
         except Exception as err:
             delay = _retry_delay(attempt, None)
             if delay is None:
-                _LOGGER.error("Datadis login exception: %s: %s", type(err).__name__, _redact(err))
-                return None
+                _LOGGER.error("Datadis login exception: %s: %s", type(err).__name__, redact_url(err))
+                return None, "network"
             await _sleep(delay)
             attempt += 1
+
+
+async def async_login(session: aiohttp.ClientSession, username: str, password: str) -> str | None:
+    """POST credentials to Datadis and return the Bearer token, or None on failure.
+
+    The endpoint is expected to return the raw token as text. A 200 whose body
+    looks like an HTML page (WAF/redirect interstitial) or is empty is treated
+    as a failure instead of storing garbage as the token.
+    """
+    token, _reason = await _login_with_reason(session, username, password)
+    return token
 
 
 async def async_get_supplies(
@@ -327,6 +340,7 @@ class Datadis:
         # "auth" (login/token rejected), "quota" (daily quota exhausted),
         # "network" (endpoint unreachable / repeated server errors).
         self.last_error: str | None = None
+        self._login_error: str | None = None
         self._quota_blocked_until: float = 0.0
 
     async def _ensure_session(self) -> aiohttp.ClientSession:
@@ -380,11 +394,15 @@ class Datadis:
         """Restore the quota window after a restart/reload."""
         if not self.user_files_path:
             return
+        blocked_until = 0.0
         try:
             with open(self._quota_state_path()) as f:
-                self._quota_blocked_until = float(json.load(f).get("blocked_until", 0.0))
-        except (OSError, ValueError):
-            pass
+                data = json.load(f)
+            if isinstance(data, dict):
+                blocked_until = float(data.get("blocked_until", 0.0))
+        except (OSError, ValueError, TypeError):
+            blocked_until = 0.0
+        self._quota_blocked_until = blocked_until
         if time.time() < self._quota_blocked_until:
             _LOGGER.info(
                 "Datadis: quota window restored, requests skipped until %s",
@@ -399,11 +417,16 @@ class Datadis:
     async def _ensure_token(self) -> bool:
         if time.time() < self._quota_blocked_until:
             _LOGGER.debug("Datadis: quota window active, skipping login")
+            self._login_error = "quota"
             return False
         if self._token:
+            self._login_error = None
             return True
         session = await self._ensure_session()
-        token = await async_login(session, self.username, self.password)
+        token, reason = await _login_with_reason(
+            session, self.username or "", self.password or ""
+        )
+        self._login_error = reason
         if token:
             self._token = token
             return True
@@ -430,7 +453,7 @@ class Datadis:
             return {}
 
         if not await self._ensure_token():
-            self.last_error = "auth"
+            self.last_error = self._login_error or "auth"
             return {}
 
         params = {
@@ -450,27 +473,36 @@ class Datadis:
         if data is None and status == 401:
             self._token = None
             if not await self._ensure_token():
-                self.last_error = "auth"
+                self.last_error = self._login_error or "auth"
                 return {}
             data, status = await self._request(self._token, _URL_CONSUMPTION, params)
 
-        if not data:
-            if data is None:
-                # empty-but-successful payloads parse to {} (legitimately empty
-                # range); only a failed request is an error signal
-                if status == 429:
-                    self.last_error = "quota"
-                elif status is None or (status and status >= 500):
-                    self.last_error = "network"
-                else:
-                    self.last_error = None
+        if data is None:
+            # empty-but-successful payloads parse to [] / {"timeCurve": []}
+            # (legitimately empty range); a failed request is an error signal.
+            if status in (401, 403):
+                self.last_error = "auth"
+            elif status == 429:
+                self.last_error = "quota"
+            else:
+                # network exception (None), 5xx, non-JSON 200, or any other
+                # non-retryable error status: treat as unreachable.
+                self.last_error = "network"
+            return {}
+
+        if isinstance(data, list):
+            records = data
+        elif isinstance(data, dict) and isinstance(data.get("timeCurve"), list):
+            records = data["timeCurve"]
+        else:
+            _LOGGER.warning(
+                "Datadis consumptions: unexpected payload (%s)",
+                list(data) if isinstance(data, dict) else type(data).__name__,
+            )
+            self.last_error = "network"
             return {}
 
         self.last_error = None
-        records = data if isinstance(data, list) else data.get("timeCurve", []) if isinstance(data, dict) else []
-        if not isinstance(records, list):
-            _LOGGER.warning("Datadis consumptions: unexpected payload type %s", type(records).__name__)
-            return {}
         result = {}
         day_offset = 0
         offset_day = None

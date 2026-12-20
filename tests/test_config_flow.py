@@ -233,6 +233,67 @@ async def test_reauth_rejects_a_password_datadis_still_refuses(
     assert entry.data["datadis_password"] == "old"
 
 
+async def test_reauth_overrides_options_credentials_and_reloads_once(
+    recorder_mock, hass, mock_datadis, monkeypatch
+):
+    """Reauth must beat entry.options (which win over entry.data at setup)
+    and must not reload the entry twice."""
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    mock_datadis([])
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=_entry_data("old-pass"),
+        options={"datadis_user": "opt-user", "datadis_password": "opt-pass"},
+        version=1,
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.datadis_password == "opt-pass"
+
+    reloads = []
+    original = type(hass.config_entries).async_reload
+
+    async def counting_reload(self, entry_id):
+        reloads.append(entry_id)
+        return await original(self, entry_id)
+
+    monkeypatch.setattr(type(hass.config_entries), "async_reload", counting_reload)
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": "reauth", "entry_id": entry.entry_id},
+        data=entry.data,
+    )
+    assert result["type"] == "form"
+    assert result["step_id"] == "reauth_confirm"
+    # The form must prefill the effective username (options win over data).
+    defaults = {
+        str(key): key.default()
+        for key in result["data_schema"].schema
+        if callable(getattr(key, "default", None))
+    }
+    assert defaults.get("datadis_user") == "opt-user"
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        user_input={"datadis_user": "new-user", "datadis_password": "new-pass"},
+    )
+    await hass.async_block_till_done()
+
+    assert result["type"] == "abort"
+    assert result["reason"] == "reauth_successful"
+    assert entry.data["datadis_user"] == "new-user"
+    assert entry.data["datadis_password"] == "new-pass"
+    # Stale credentials must not shadow the new ones in the data+options merge.
+    assert "datadis_user" not in entry.options
+    assert "datadis_password" not in entry.options
+    assert entry.runtime_data.datadis_user == "new-user"
+    assert entry.runtime_data.datadis_password == "new-pass"
+    assert reloads.count(entry.entry_id) == 1
+
+
 def _options_entry_data():
     return {
         "datadis_user": "old-user",

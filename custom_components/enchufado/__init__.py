@@ -78,8 +78,17 @@ def _prepare_data_dir(base_path: str, data_path: str, datadis: Datadis) -> None:
             legacy = os.path.join(base_path, name)
             target = os.path.join(data_path, name)
             if exists(legacy) and not exists(target):
-                os.replace(legacy, target)
-                _LOGGER.info("Enchufado: adopted legacy data file %s", name)
+                try:
+                    os.replace(legacy, target)
+                except OSError as err:
+                    # Best effort: a permission error must not abort entry
+                    # setup. The legacy file stays in place and the entry
+                    # starts with a fresh history instead.
+                    _LOGGER.warning(
+                        "Enchufado: could not adopt legacy data file %s: %s", name, err
+                    )
+                else:
+                    _LOGGER.info("Enchufado: adopted legacy data file %s", name)
     datadis.load_quota_state()
 
 
@@ -109,8 +118,12 @@ def _import_task(entry, force: bool = False) -> None:
     async def _run() -> None:
         await coordinator.import_energy_data(force)
 
-    def _on_done(_task) -> None:
+    def _on_done(task) -> None:
         coordinator.import_running = False
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                _LOGGER.error("Enchufado import failed: %s", exc, exc_info=exc)
         if coordinator.pending_force:
             coordinator.pending_force = False
             _import_task(entry, force=True)
@@ -154,8 +167,14 @@ def _setup_services(hass) -> None:
                 continue
             coordinator.import_running = True
 
-            def _clear_running(_task, coord=coordinator) -> None:
+            def _clear_running(task, coord=coordinator) -> None:
                 coord.import_running = False
+                if not task.cancelled():
+                    exc = task.exception()
+                    if exc is not None:
+                        _LOGGER.error(
+                            "Enchufado reprocess failed: %s", exc, exc_info=exc
+                        )
 
             task = entry.async_create_task(
                 hass, coordinator.reprocess_energy_data(), "enchufado reprocess"

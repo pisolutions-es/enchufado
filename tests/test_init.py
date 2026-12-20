@@ -186,8 +186,14 @@ async def test_scheduled_import_sleep_cancelled_on_unload(recorder_mock, hass, m
     from homeassistant.util import dt as dt_util
     from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
-    tomorrow = dt_util.utcnow() + _dt.timedelta(days=1)
-    async_fire_time_changed(hass, tomorrow.replace(hour=6, minute=30, second=0, microsecond=0))
+    # Fire the next 06:30 in the hass local timezone: async_track_time_change
+    # schedules in hass.config.time_zone, so a UTC timestamp silently missed
+    # the tracker whenever the real UTC clock was past 06:30 local.
+    local_now = dt_util.now(dt_util.get_time_zone(hass.config.time_zone))
+    trigger = (local_now + _dt.timedelta(days=1)).replace(
+        hour=6, minute=30, second=0, microsecond=0
+    )
+    async_fire_time_changed(hass, trigger)
     # Let the eager-started scheduled-import task reach its jitter sleep
     # WITHOUT block_till_done — that would await the sleep and let the import
     # run while the entry is still loaded, which is correct behaviour but not
@@ -284,6 +290,45 @@ async def test_reprocess_is_ignored_while_import_runs(recorder_mock, hass, monke
 
     assert reprocessed == []
     assert any("reprocess_energy_data ignored" in r.message for r in caplog.records)
+
+
+async def test_background_import_and_reprocess_failures_are_logged(
+    recorder_mock, hass, monkeypatch, caplog
+):
+    """A raising background task must be logged and still release the guard."""
+    import logging
+
+    await _mock_apis(monkeypatch)
+    entry = MockConfigEntry(domain=DOMAIN, data=_entry_data(), version=1)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    from custom_components.enchufado import coordinator
+
+    async def import_boom(_self, force=False):
+        raise RuntimeError("import exploded")
+
+    async def reprocess_boom(_self):
+        raise RuntimeError("reprocess exploded")
+
+    monkeypatch.setattr(coordinator.EnchufadoCoordinator, "import_energy_data", import_boom)
+    monkeypatch.setattr(
+        coordinator.EnchufadoCoordinator, "reprocess_energy_data", reprocess_boom
+    )
+    coordinator_obj = entry.runtime_data
+
+    with caplog.at_level(logging.ERROR, logger="custom_components.enchufado"):
+        await hass.services.async_call(DOMAIN, "import_energy_data", blocking=True)
+        await hass.async_block_till_done()
+        assert coordinator_obj.import_running is False
+        await hass.services.async_call(DOMAIN, "reprocess_energy_data", blocking=True)
+        await hass.async_block_till_done()
+        assert coordinator_obj.import_running is False
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("import exploded" in m for m in messages)
+    assert any("reprocess exploded" in m for m in messages)
 
 
 async def test_unload_removes_the_summary_state(recorder_mock, hass, monkeypatch):

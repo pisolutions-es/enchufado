@@ -2,8 +2,8 @@
 
 Issues are created/cleared at the end of every import cycle based on the
 last-error health signals of the upstream clients (Datadis, REE). They are
-informational (no repair flow yet — see odd/findings.md #1 for the planned
-reauth flow), but they take the outage out of the debug log and into the UI.
+informational (the Datadis 401 path additionally starts the reauth flow),
+but they take the outage out of the debug log and into the UI.
 """
 from __future__ import annotations
 

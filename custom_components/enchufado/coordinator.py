@@ -49,7 +49,7 @@ from .const import (
 from .datadis import Datadis
 from .ree import REE
 from .repairs import async_manage_repairs
-from .util import MADRID_TZ, madrid_timestamp, madrid_today
+from .util import MADRID_TZ, madrid_day_hours, madrid_timestamp, madrid_today
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -481,7 +481,7 @@ class EnchufadoCoordinator:
                 day = datetime.datetime.fromtimestamp(ts, MADRID_TZ).date()
                 if day == previous_day:
                     hours += 1
-                elif hours in (23, 24, 25) or day < start_date:
+                elif previous_day < start_date or hours == madrid_day_hours(previous_day):
                     previous_day = day
                     hours = 1
                 else:
@@ -497,7 +497,7 @@ class EnchufadoCoordinator:
                 # partial by the distributor (e.g. published only up to 14:00)
                 # was accepted as complete, and the next import resumed at
                 # last_day + 1, leaving those hours missing forever.
-                if previous_day >= start_date and hours not in (23, 24, 25):
+                if previous_day >= start_date and hours != madrid_day_hours(previous_day):
                     _LOGGER.info(
                         "%s: last stored day %s has %d hours — dropping it so the "
                         "next import re-fetches the missing ones",
@@ -701,7 +701,6 @@ class EnchufadoCoordinator:
         existing_by_start = {p["start_date"]: p for p in existing}
         start_date = datetime.datetime.fromtimestamp(min(consumptions.keys()), MADRID_TZ).date()
         end_date = datetime.datetime.fromtimestamp(max(consumptions.keys()), MADRID_TZ).date()
-        today = madrid_today()
 
         for p in self.generate_monthly_periods(
             start_date,
@@ -709,19 +708,27 @@ class EnchufadoCoordinator:
             self.power_high or 4.6,
             self.power_low or 4.6,
         ):
-            if p["start_date"] not in existing_by_start:
+            existing_p = existing_by_start.get(p["start_date"])
+            if existing_p is None:
                 existing_by_start[p["start_date"]] = p
-            else:
-                existing_p = existing_by_start[p["start_date"]]
-                # Current month is incomplete: refresh end_date and force recalculation
-                if p["start_date"].month == today.month and p["start_date"].year == today.year:
-                    existing_p["end_date"] = p["end_date"]
-                    existing_p.pop("total_cost", None)
-                    existing_p.pop("total_consumption", None)
-                    existing_p.pop("power_cost", None)
-                    existing_p.pop("energy_cost", None)
-                    existing_p.pop("rent_cost", None)
-                    existing_p.pop("tax_cost", None)
+            elif p["end_date"] > existing_p["end_date"]:
+                # The data range grew: either the current month advanced or a
+                # month just closed (its end_date used to stay frozen at the
+                # last "current month" refresh, i.e. today-2, silently leaving
+                # its final days out of the bill). Extend it and force
+                # recalculation by dropping the cost computed on the shorter
+                # range. A period whose range did not grow keeps its cost, so
+                # an unchanged cycle does not re-simulate the current month.
+                existing_p["end_date"] = p["end_date"]
+                for field in (
+                    "total_cost",
+                    "total_consumption",
+                    "power_cost",
+                    "energy_cost",
+                    "rent_cost",
+                    "tax_cost",
+                ):
+                    existing_p.pop(field, None)
 
         result = sorted(existing_by_start.values(), key=lambda p: p["start_date"])
         return result
@@ -729,7 +736,12 @@ class EnchufadoCoordinator:
     async def get_bill(self, billing_period, consumptions):
         """Extract consumption for one billing period and request CNMC estimate."""
         start_ts = madrid_timestamp(billing_period["start_date"])
-        end_ts = madrid_timestamp(billing_period["end_date"]) + 86399
+        # Last second before the next Madrid midnight: +86399 assumes a 24 h
+        # day, leaking the next day's 00:00 on spring-forward (23 h) and
+        # dropping the last hour on fall-back (25 h).
+        end_ts = madrid_timestamp(
+            billing_period["end_date"] + datetime.timedelta(days=1)
+        ) - 1
 
         period_consumptions = {
             ts: consumptions[ts]["value"]
