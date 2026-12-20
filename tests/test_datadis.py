@@ -6,7 +6,9 @@ import pytest
 
 from custom_components.enchufado import datadis
 from custom_components.enchufado.datadis import Datadis, async_get_supplies
-from custom_components.enchufado.util import madrid_timestamp
+from custom_components.enchufado.util import MADRID_TZ, madrid_timestamp
+
+from freezegun import freeze_time
 
 from fakes import FakeResponse, install_fake_session, route
 
@@ -264,6 +266,101 @@ def test_quota_state_corrupt_file_is_ignored(tmp_path):
     client.load_quota_state()
 
     assert client.quota_blocked_until() == 0.0
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "[]",
+        "null",
+        '"string"',
+        '{"blocked_until": "abc"}',
+        '{"blocked_until": null}',
+        '{"blocked_until": []}',
+    ],
+)
+def test_quota_state_malformed_payloads_are_ignored(tmp_path, payload):
+    """Valid JSON that is not a {blocked_until: number} object must not crash setup."""
+    (tmp_path / "datadis_quota_state.json").write_text(payload)
+    client = _make_datadis(user_files_path=str(tmp_path))
+
+    client.load_quota_state()
+
+    assert client.quota_blocked_until() == 0.0
+
+
+def test_next_midnight_follows_madrid_calendar_days():
+    """+86400 s is 1 h off on the DST transition days."""
+    import datetime as _dt
+
+    with freeze_time(_dt.datetime(2026, 3, 29, 12, 0, tzinfo=MADRID_TZ)):
+        spring = datadis._next_midnight()
+    assert spring == _dt.datetime(2026, 3, 30, 0, 0, tzinfo=MADRID_TZ).timestamp()
+
+    with freeze_time(_dt.datetime(2026, 10, 25, 12, 0, tzinfo=MADRID_TZ)):
+        fall = datadis._next_midnight()
+    assert fall == _dt.datetime(2026, 10, 26, 0, 0, tzinfo=MADRID_TZ).timestamp()
+
+
+async def test_consumptions_401_after_refresh_reports_auth(monkeypatch):
+    """A still-rejected fresh token is an auth failure, not a healthy cycle."""
+    fake = install_fake_session(monkeypatch, [
+        route("POST", r"nikola-auth", FakeResponse(200, text="fresh-token")),
+        route("GET", r"get-consumption-data", FakeResponse(401, text="nope")),
+    ])
+    client = _make_datadis(session=fake["session"], token=None)
+    d = datetime.date(2026, 3, 1)
+
+    assert await client.consumptions(d, d) == {}
+    assert client.last_error == "auth"
+
+
+async def test_login_network_failure_reports_network_not_auth(monkeypatch):
+    """A connectivity outage at login must not trigger the password reauth."""
+    def boom(**_):
+        raise OSError("dns fail")
+
+    fake = install_fake_session(monkeypatch, [route("POST", r"nikola-auth", boom)])
+    client = _make_datadis(session=fake["session"], token=None)
+    d = datetime.date(2026, 3, 1)
+
+    assert await client.consumptions(d, d) == {}
+    assert client.last_error == "network"
+
+
+async def test_login_rejected_reports_auth(monkeypatch):
+    fake = install_fake_session(monkeypatch, [
+        route("POST", r"nikola-auth", FakeResponse(401, text="bad creds")),
+    ])
+    client = _make_datadis(session=fake["session"], token=None)
+    d = datetime.date(2026, 3, 1)
+
+    assert await client.consumptions(d, d) == {}
+    assert client.last_error == "auth"
+
+
+async def test_consumptions_malformed_200_payload_reports_network(monkeypatch):
+    fake = install_fake_session(monkeypatch, [
+        route("GET", r"get-consumption-data",
+              FakeResponse(200, json_data={"message": "server error"})),
+    ])
+    client = _make_datadis(session=fake["session"])
+    d = datetime.date(2026, 3, 1)
+
+    assert await client.consumptions(d, d) == {}
+    assert client.last_error == "network"
+
+
+async def test_consumptions_non_json_200_reports_network(monkeypatch):
+    fake = install_fake_session(monkeypatch, [
+        route("GET", r"get-consumption-data",
+              FakeResponse(200, text="<html>blocked by WAF</html>")),
+    ])
+    client = _make_datadis(session=fake["session"])
+    d = datetime.date(2026, 3, 1)
+
+    assert await client.consumptions(d, d) == {}
+    assert client.last_error == "network"
 
 
 async def test_quota_window_reports_quota_not_auth(monkeypatch):

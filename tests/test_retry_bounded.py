@@ -57,6 +57,26 @@ async def test_request_with_persistent_429_plus_retry_after_terminates(monkeypat
     assert len([c for c in fake["calls"] if c["method"] == "GET"]) == datadis._MAX_RETRIES + 1
 
 
+async def test_persistent_429_with_retry_after_does_not_lock_the_daily_quota(
+    monkeypatch,
+):
+    """Retry-After is a transient rate limit: only a bare repeated 429 means
+    the daily quota is exhausted and should short-circuit until midnight."""
+    fake = install_fake_session(
+        monkeypatch,
+        [route("GET", r"get-consumption-data", lambda **_: FakeResponse(
+            429, text="slow down", headers={"Retry-After": "60"}))],
+    )
+    client = Datadis(None, "", "user", "pass", "ES-CUPS", "2", 1, session=fake["session"])
+    client._token = "tok"
+
+    d = datetime.date(2026, 3, 1)
+    assert await client.consumptions(d, d) == {}
+
+    assert client.last_error == "quota"
+    assert client.quota_blocked_until() == 0.0
+
+
 async def test_request_with_persistent_500_plus_retry_after_terminates(monkeypatch):
     fake = install_fake_session(
         monkeypatch,
