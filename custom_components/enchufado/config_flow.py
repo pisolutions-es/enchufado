@@ -165,6 +165,9 @@ class EnchufadoConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_reauth_confirm(self, user_input: Optional[Dict[str, Any]] = None):
         errors = {}
         entry = self._get_reauth_entry()
+        # Options win over data in async_setup_entry's merge, so the form must
+        # show the effective values rather than the stale initial ones.
+        current = {**entry.data, **entry.options}
         if user_input is not None:
             username = user_input[CONF_DATADIS_USER].strip()
             password = user_input[CONF_DATADIS_PASSWORD]
@@ -175,17 +178,26 @@ class EnchufadoConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "cannot_connect"
             else:
                 # data_updates keeps the rest of the entry untouched (CUPS,
-                # powers, ESIOS token) and the reload rebuilds the coordinator
-                # with the accepted credentials.
-                return self.async_update_reload_and_abort(
+                # powers, ESIOS token). Stale credential keys are dropped from
+                # entry.options: otherwise the old options password would keep
+                # shadowing the new one in the data+options merge. The entry's
+                # update listener reloads the entry once, so
+                # async_update_and_abort is used instead of the reloading
+                # variant (which would schedule a second reload).
+                remaining_options = {
+                    key: value
+                    for key, value in entry.options.items()
+                    if key not in (CONF_DATADIS_USER, CONF_DATADIS_PASSWORD)
+                }
+                return self.async_update_and_abort(
                     entry,
                     data_updates={
                         CONF_DATADIS_USER: username,
                         CONF_DATADIS_PASSWORD: password,
                     },
+                    options=remaining_options,
                 )
 
-        current = entry.data
         return self.async_show_form(
             step_id="reauth_confirm",
             data_schema=vol.Schema(
