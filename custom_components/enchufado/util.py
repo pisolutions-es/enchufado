@@ -1,8 +1,19 @@
 """Shared helpers for Enchufado integration."""
 import datetime
+import re
 from zoneinfo import ZoneInfo
 
 MADRID_TZ = ZoneInfo("Europe/Madrid")
+
+
+def redact_url(text: object) -> str:
+    """Strip query strings from URLs embedded in error/exception text.
+
+    aiohttp puts the full request URL in ClientError messages; Datadis carries
+    the CUPS and the authorized NIF in its query string and CNMC the zip code.
+    Those messages land in HA logs that users paste into public issues.
+    """
+    return re.sub(r"\?[^\s'\"]*", "?<redacted>", str(text))
 
 
 def madrid_today() -> datetime.date:

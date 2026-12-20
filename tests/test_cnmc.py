@@ -106,6 +106,36 @@ async def test_upload_network_error_swallowed(monkeypatch):
     assert "total_cost" not in result  # no crash, no cost
 
 
+async def test_gap_of_one_missing_hour_is_skipped(monkeypatch):
+    """A single missing hour leaves a 2 h gap: the curve is incomplete."""
+    period = _period(days=2)
+    cons = _consumptions(hours=48)
+    keys = sorted(cons)
+    cons.pop(keys[25])
+    fake = install_fake_session(monkeypatch, [])
+    _, csv = await calculate_bill(fake["session"], period, "CUPS", cons, "28001")
+    assert csv is None
+    assert fake["calls"] == []
+
+
+async def test_upload_non_200_does_not_request_the_bill(monkeypatch):
+    period = _period(days=2)
+    bill = {"graficoGastoTotalActual": {
+        "importeTotal": 1.0, "importePotencia": 1.0, "importeEnergia": 1.0,
+        "importeAlquiler": 1.0, "importeIVA": 1.0,
+    }}
+    fake = install_fake_session(monkeypatch, [
+        route("POST", r"cargar/curvaConsumo",
+              FakeResponse(500, text="ERROR500-upload failed")),
+        route("GET", r"ofertas/pvpc", FakeResponse(200, json_data=bill)),
+    ])
+    result, _ = await calculate_bill(
+        fake["session"], period, "CUPS", _consumptions(hours=48), "28001"
+    )
+    assert "total_cost" not in result
+    assert not [c for c in fake["calls"] if c["method"] == "GET"]
+
+
 async def test_bill_dates_are_not_taken_from_daily_consumo(monkeypatch):
     """graficaConsumoDiario must not rewrite the period's own date range.
 

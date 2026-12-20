@@ -10,13 +10,12 @@ import logging
 import math
 import os
 import random
-import re
 import time
 
 import aiohttp
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
-from .util import MADRID_TZ, madrid_timestamp
+from .util import MADRID_TZ, madrid_timestamp, redact_url
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -87,16 +86,6 @@ def _retry_delay(attempt: int, retry_after: str | None) -> float | None:
     if attempt >= _MAX_RETRIES:
         return None
     return min(60.0, _BACKOFF_BASE * (2**attempt)) * random.uniform(0.5, 1.5)
-
-
-def _redact(text: str) -> str:
-    """Strip query strings from URLs embedded in error/exception text.
-
-    aiohttp puts the full request URL in ClientError messages, and Datadis
-    carries the CUPS and the authorized NIF in the query string. Those
-    messages land in HA logs that users paste into public issues.
-    """
-    return re.sub(r"\?[^\s'\"]*", "?<redacted>", str(text))
 
 
 async def _request(
@@ -177,12 +166,12 @@ async def _request(
         except Exception as err:
             delay = _retry_delay(attempt, None)
             if delay is None:
-                _LOGGER.error("Datadis request failed: %s: %s", type(err).__name__, _redact(err))
+                _LOGGER.error("Datadis request failed: %s: %s", type(err).__name__, redact_url(err))
                 return None, None
             _LOGGER.debug(
                 "Datadis request failed (%s: %s), retrying in %.1fs",
                 type(err).__name__,
-                _redact(err),
+                redact_url(err),
                 delay,
             )
             await _sleep(delay)
@@ -220,7 +209,7 @@ async def _login_with_reason(
                         await _sleep(delay)
                         attempt += 1
                         continue
-                _LOGGER.error("Datadis login failed (%s): %s", resp.status, _redact(text[:200]))
+                _LOGGER.error("Datadis login failed (%s): %s", resp.status, redact_url(text[:200]))
                 if resp.status in (401, 403):
                     return None, "auth"
                 if resp.status == 429:
@@ -231,7 +220,7 @@ async def _login_with_reason(
         except Exception as err:
             delay = _retry_delay(attempt, None)
             if delay is None:
-                _LOGGER.error("Datadis login exception: %s: %s", type(err).__name__, _redact(err))
+                _LOGGER.error("Datadis login exception: %s: %s", type(err).__name__, redact_url(err))
                 return None, "network"
             await _sleep(delay)
             attempt += 1
