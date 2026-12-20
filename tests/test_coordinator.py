@@ -168,3 +168,198 @@ def test_madrid_timestamp_independent_of_host_tz():
     assert datetime.datetime.fromtimestamp(t, MADRID_TZ).hour == 12
     d = datetime.date(2026, 1, 1)
     assert datetime.datetime.fromtimestamp(madrid_timestamp(d), MADRID_TZ).hour == 0
+
+
+def test_madrid_day_hours_handles_dst_days():
+    from custom_components.enchufado.util import madrid_day_hours
+
+    assert madrid_day_hours(datetime.date(2026, 3, 10)) == 24
+    assert madrid_day_hours(datetime.date(2026, 3, 29)) == 23
+    assert madrid_day_hours(datetime.date(2026, 10, 25)) == 25
+
+
+# ------------------------------------------------------------------ get_bill boundary
+
+async def test_get_bill_end_boundary_handles_23_and_25_hour_days(
+    monkeypatch, tmp_path
+):
+    import types
+
+    from custom_components.enchufado import coordinator as coord_mod
+    from custom_components.enchufado.coordinator import EnchufadoCoordinator
+    from fakes import FakeSession, use_data_path
+
+    captured = {}
+
+    async def fake_bill(session, period, cups, consumptions, zip_code):
+        captured["consumptions"] = consumptions
+        return period, None
+
+    monkeypatch.setattr(coord_mod, "calculate_bill", fake_bill)
+
+    class HassStub:
+        config = types.SimpleNamespace(path=lambda *_a: str(tmp_path))
+
+        async def async_add_executor_job(self, fn, *args):
+            return fn(*args)
+
+    config = {
+        "datadis_user": "u",
+        "datadis_password": "p",
+        "cups": "CUPS",
+        "distributor_code": "2",
+        "point_type": 1,
+        "power_high": 4.6,
+        "power_low": 4.6,
+        "zip_code": "28001",
+        "esios_token": None,
+    }
+    coord = EnchufadoCoordinator(
+        HassStub(), types.SimpleNamespace(entry_id="e"), config, session=FakeSession([], [])
+    )
+    use_data_path(coord, tmp_path)
+
+    # Spring-forward: 2026-03-29 has 23 hours. Next day 00:00 must not leak in.
+    spring = datetime.date(2026, 3, 29)
+    spring_start = madrid_timestamp(spring)
+    spring_consumptions = {
+        spring_start + i * 3600: {"value": 1.0, "reading_type": "R"}
+        for i in range(23)
+    }
+    spring_consumptions[spring_start + 23 * 3600] = {"value": 9.0, "reading_type": "R"}
+    await coord.get_bill(
+        {"start_date": spring, "end_date": spring, "power_high": 4.6, "power_low": 4.6},
+        spring_consumptions,
+    )
+    assert len(captured["consumptions"]) == 23
+    assert spring_start + 23 * 3600 not in captured["consumptions"]
+
+    # Fall-back: 2026-10-25 has 25 hours. The 25th hour must be included.
+    fall = datetime.date(2026, 10, 25)
+    fall_start = madrid_timestamp(fall)
+    fall_consumptions = {
+        fall_start + i * 3600: {"value": 1.0, "reading_type": "R"}
+        for i in range(25)
+    }
+    await coord.get_bill(
+        {"start_date": fall, "end_date": fall, "power_high": 4.6, "power_low": 4.6},
+        fall_consumptions,
+    )
+    assert len(captured["consumptions"]) == 25
+
+
+# ------------------------------------------------------------------ billing periods refresh
+
+def _coord_with_data_dir(tmp_path):
+    import types
+
+    from custom_components.enchufado.coordinator import EnchufadoCoordinator
+    from fakes import FakeSession, use_data_path
+
+    class HassStub:
+        config = types.SimpleNamespace(path=lambda *_a: str(tmp_path))
+
+        async def async_add_executor_job(self, fn, *args):
+            return fn(*args)
+
+    config = {
+        "datadis_user": "u",
+        "datadis_password": "p",
+        "cups": "CUPS",
+        "distributor_code": "2",
+        "point_type": 1,
+        "power_high": 4.6,
+        "power_low": 4.6,
+        "zip_code": "28001",
+        "esios_token": None,
+    }
+    coord = EnchufadoCoordinator(
+        HassStub(), types.SimpleNamespace(entry_id="e"), config, session=FakeSession([], [])
+    )
+    use_data_path(coord, tmp_path)
+    return coord
+
+
+def _stored_period(start, end, cost=50.0):
+    return {
+        "start_date": start,
+        "end_date": end,
+        "power_high": 4.6,
+        "power_low": 4.6,
+        "total_cost": cost,
+        "total_consumption": 100.0,
+        "power_cost": 10.0,
+        "energy_cost": 30.0,
+        "rent_cost": 1.0,
+        "tax_cost": 9.0,
+    }
+
+
+async def test_closed_month_is_extended_and_repriced_when_data_grows(tmp_path):
+    """The previous month used to stay frozen at its last 'current month'
+    end date (today-2), silently leaving its last days out of the bill."""
+    from custom_components.enchufado import coordinator as coord_mod
+    from custom_components.enchufado.coordinator import EnchufadoCoordinator
+
+    coord = _coord_with_data_dir(tmp_path)
+    EnchufadoCoordinator.save_billing_periods(
+        coord.billing_periods_file,
+        [_stored_period(datetime.date(2026, 3, 1), datetime.date(2026, 3, 29))],
+    )
+    consumptions = {
+        madrid_timestamp(datetime.datetime(2026, 3, 1, 12)): {"value": 0.5, "reading_type": "R"},
+        madrid_timestamp(datetime.datetime(2026, 3, 31, 12)): {"value": 0.5, "reading_type": "R"},
+    }
+
+    periods = await coord.get_billing_periods(consumptions)
+
+    assert len(periods) == 1
+    assert periods[0]["end_date"] == datetime.date(2026, 3, 31)
+    assert "total_cost" not in periods[0]
+    assert "total_consumption" not in periods[0]
+
+
+async def test_period_with_current_end_date_keeps_its_cost(tmp_path):
+    from custom_components.enchufado.coordinator import EnchufadoCoordinator
+
+    coord = _coord_with_data_dir(tmp_path)
+    EnchufadoCoordinator.save_billing_periods(
+        coord.billing_periods_file,
+        [_stored_period(datetime.date(2026, 3, 1), datetime.date(2026, 3, 31))],
+    )
+    consumptions = {
+        madrid_timestamp(datetime.datetime(2026, 3, 1, 12)): {"value": 0.5, "reading_type": "R"},
+        madrid_timestamp(datetime.datetime(2026, 3, 31, 12)): {"value": 0.5, "reading_type": "R"},
+    }
+
+    periods = await coord.get_billing_periods(consumptions)
+
+    assert periods[0]["end_date"] == datetime.date(2026, 3, 31)
+    assert periods[0]["total_cost"] == 50.0
+
+
+async def test_current_month_cost_survives_when_the_range_did_not_grow(
+    tmp_path, monkeypatch
+):
+    from custom_components.enchufado import coordinator as coord_mod
+    from custom_components.enchufado.coordinator import EnchufadoCoordinator
+
+    monkeypatch.setattr(coord_mod, "madrid_today", lambda: datetime.date(2026, 4, 10))
+    coord = _coord_with_data_dir(tmp_path)
+    EnchufadoCoordinator.save_billing_periods(
+        coord.billing_periods_file,
+        [
+            _stored_period(datetime.date(2026, 3, 1), datetime.date(2026, 3, 31)),
+            _stored_period(datetime.date(2026, 4, 1), datetime.date(2026, 4, 10), cost=20.0),
+        ],
+    )
+    consumptions = {
+        madrid_timestamp(datetime.datetime(2026, 3, 1, 12)): {"value": 0.5, "reading_type": "R"},
+        madrid_timestamp(datetime.datetime(2026, 4, 10, 12)): {"value": 0.5, "reading_type": "R"},
+    }
+
+    periods = await coord.get_billing_periods(consumptions)
+
+    by_start = {p["start_date"]: p for p in periods}
+    assert by_start[datetime.date(2026, 4, 1)]["total_cost"] == 20.0
+    assert by_start[datetime.date(2026, 3, 1)]["total_cost"] == 50.0

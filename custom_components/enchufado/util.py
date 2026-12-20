@@ -37,6 +37,15 @@ def madrid_timestamp(value: datetime.date) -> int:
     (common on cloud VMs, NAS or Docker installs that default to UTC), that silently
     shifts every consumption/price record into the wrong hour.
     """
+    if isinstance(value, datetime.datetime) and value.tzinfo is not None:
+        return int(value.timestamp())
     if not isinstance(value, datetime.datetime):
         value = datetime.datetime.combine(value, datetime.time())
     return int(value.replace(tzinfo=MADRID_TZ).timestamp())
+
+
+def madrid_day_hours(day: datetime.date) -> int:
+    """Number of real hours in a Madrid calendar day (23, 24 or 25 with DST)."""
+    start = madrid_timestamp(day)
+    end = madrid_timestamp(day + datetime.timedelta(days=1))
+    return (end - start) // 3600
