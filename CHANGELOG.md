@@ -4,6 +4,76 @@ All notable changes to this fork are documented here. This fork is based on
 [Migux13/enchufado](https://github.com/Migux13/enchufado) (MIT); the v1.x
 releases build on this fork's own [1.0.0-fork](#100-fork--2026-09-17).
 
+## [Unreleased]
+
+Code-review and hardening pass (2026-12) over the 1.3.0-fork integration.
+No entity IDs, statistic IDs, CSV formats or config-entry schema changed.
+Suite: **155 → 183 passed**. Full report in `REVIEW-2026-12.md`.
+
+### Fixed
+
+- **Reauth was shadowed by the options flow.** The options flow stores
+  credentials in `entry.options`, which win over `entry.data` in the setup
+  merge; reauth only updated `entry.data`, so a previously saved options
+  password kept winning and the form prefilled the stale username. Reauth now
+  prefills the effective config, drops the stale credential keys from
+  `entry.options` and triggers a single reload (the update listener already
+  reloads; the old call scheduled a second one).
+- **Malformed quota-state JSON crashed entry setup.** A file containing valid
+  JSON that is not a `{blocked_until: number}` object (list, null, string)
+  raised `AttributeError`/`TypeError` out of `load_quota_state()`.
+- **Quota reset was one hour off on DST days.** `_next_midnight()` used
+  `midnight + 86400 s`; it now uses the next Madrid calendar day.
+- **Datadis health signals were wrong in several paths.** A 401/403 after the
+  token refresh left `last_error` empty (no repair issue, no reauth); a
+  malformed 200 payload (non-JSON or dict without `timeCurve`) also looked
+  healthy; and a login network/5xx/HTML failure was reported as `"auth"`,
+  prompting the user for a new password during an outage. Login now reports
+  `"auth"` (401/403), `"quota"` (persistent 429) or `"network"` (connectivity,
+  5xx, unexpected body).
+- **A 429 carrying `Retry-After` locked the daily quota until midnight.** Only
+  a repeated 429 *without* `Retry-After` now sets the daily quota window.
+- **Day completeness accepted any 23-hour day.** Expected hours now follow the
+  real Madrid day length (23/24/25 h), so a partial normal day is re-fetched
+  instead of being kept as complete.
+- **Billing period boundaries assumed a 24-hour day.** `get_bill` ended at
+  `end_date midnight + 86399 s`, leaking the next day's 00:00 on
+  spring-forward days and dropping the 25th hour on fall-back days.
+- **The previous month's bill never included its final days.** A stored
+  period's `end_date` was only refreshed while it was the current calendar
+  month, freezing it at `today - 2` (Datadis' delay) when the month closed.
+  Periods are now extended whenever their data range grows, and their cost is
+  cleared only then; an unchanged range no longer re-simulates the current
+  month on every cycle.
+- **CNMC error logs leaked the zip code.** Exception text can embed the CNMC
+  URL (`codigoPostal=...`); query strings are now redacted via the shared
+  `util.redact_url` (also used by Datadis).
+- **CNMC upload status was ignored.** A non-200 upload could be parsed as a
+  file id and followed by a bogus bill request; non-200 now leaves the period
+  unpriced.
+- **CNMC accepted a missing hour.** The gap check allowed exactly 2 h
+  (one missing hour), producing a silently undercounted bill; any gap > 1 h
+  now skips the period.
+- **`madrid_timestamp()` relabeled aware datetimes** instead of converting
+  them.
+- **Legacy file adoption could abort setup.** An `OSError` moving legacy
+  CSV/quota files now logs a warning and lets setup continue.
+- **Background import/reprocess failures were swallowed** as "Task exception
+  was never retrieved"; the done-callbacks now log the exception and still
+  release `import_running` / run a queued forced import.
+- **Time-of-day flaky test**: the scheduled-import test fired 06:30 UTC while
+  the tracker schedules in the HA local timezone.
+
+### Changed
+
+- Reauth clears the stale `datadis_user`/`datadis_password` keys from
+  `entry.options` so `{**entry.data, **entry.options}` resolves to the new
+  credentials.
+- A month with a missing consumption hour is left unpriced instead of being
+  simulated with an undercounted curve.
+- The current month's bill is re-simulated only when its consumption range
+  grew (or on a forced import), not on every import cycle.
+
 ## [1.3.0-fork] — 2026-10-28
 
 Full audit of the integration by **Antigravity CLI** (`agy`, model
