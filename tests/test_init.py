@@ -186,8 +186,14 @@ async def test_scheduled_import_sleep_cancelled_on_unload(recorder_mock, hass, m
     from homeassistant.util import dt as dt_util
     from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
-    tomorrow = dt_util.utcnow() + _dt.timedelta(days=1)
-    async_fire_time_changed(hass, tomorrow.replace(hour=6, minute=30, second=0, microsecond=0))
+    # Fire the next 06:30 in the hass local timezone: async_track_time_change
+    # schedules in hass.config.time_zone, so a UTC timestamp silently missed
+    # the tracker whenever the real UTC clock was past 06:30 local.
+    local_now = dt_util.now(dt_util.get_time_zone(hass.config.time_zone))
+    trigger = (local_now + _dt.timedelta(days=1)).replace(
+        hour=6, minute=30, second=0, microsecond=0
+    )
+    async_fire_time_changed(hass, trigger)
     # Let the eager-started scheduled-import task reach its jitter sleep
     # WITHOUT block_till_done — that would await the sleep and let the import
     # run while the entry is still loaded, which is correct behaviour but not
