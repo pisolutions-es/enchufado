@@ -65,6 +65,8 @@ async def async_get_config_entry_diagnostics(
         _file_stats, coordinator.user_files_path or hass.config.path(DOMAIN)
     )
     blocked_until = coordinator.datadis.quota_blocked_until()
+    last_fetch = coordinator.datadis.last_fetch_at()
+    cooldown_s = int(coordinator.datadis.cooldown_remaining())
 
     return {
         "entry": {
@@ -84,6 +86,14 @@ async def async_get_config_entry_diagnostics(
                 if blocked_until > 0
                 else None
             ),
+            "datadis_last_fetch_at": (
+                datetime.datetime.fromtimestamp(
+                    last_fetch, MADRID_TZ
+                ).isoformat()
+                if last_fetch > 0
+                else None
+            ),
+            "datadis_cooldown_remaining_s": cooldown_s,
         },
         "files": files,
     }

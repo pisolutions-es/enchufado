@@ -4,6 +4,7 @@ Implements authentication and data fetching directly against
 https://datadis.es/private-api without external library dependencies.
 """
 import asyncio
+import base64
 import datetime
 import json
 import logging
@@ -25,8 +26,13 @@ _URL_CONSUMPTION = "https://datadis.es/api-private/api/get-consumption-data-v2"
 _URL_CONTRACT = "https://datadis.es/api-private/api/get-contract-detail-v2"
 
 _TIMEOUT = aiohttp.ClientTimeout(total=60, connect=15)
-_MAX_RETRIES = 3  # extra attempts after the first for transient failures
+_MAX_RETRIES = 3  # extra attempts after the first for transient 5xx/network failures
+_MAX_429_RETRIES = 1  # at most 1 retry on 429 with Retry-After; 0 on bare 429
+_MAX_RETRY_AFTER_429 = 60.0  # never stall or burn quota on huge Retry-After
 _BACKOFF_BASE = 1.0  # seconds; exponential with full jitter, capped at 60s
+MIN_FETCH_INTERVAL_S = 12 * 3600  # 12h cooldown between non-forced Datadis fetches
+_DEFAULT_TOKEN_TTL_S = 18 * 3600  # conservative fallback when JWT has no exp claim
+_TOKEN_EXPIRY_BUFFER_S = 300.0  # refresh 5 min before JWT exp
 
 DISTRIBUTOR_CODES = {
     "1": "Viesgo",
@@ -43,6 +49,23 @@ DISTRIBUTOR_CODES = {
 async def _sleep(seconds: float) -> None:
     """Wait helper; tests patch this indirection instead of asyncio.sleep."""
     await asyncio.sleep(seconds)
+
+
+def _decode_jwt_exp(token: str) -> float:
+    """Extract JWT ``exp`` (minus safety buffer), or return a conservative TTL."""
+    fallback = time.time() + _DEFAULT_TOKEN_TTL_S
+    parts = (token or "").split(".")
+    if len(parts) != 3:
+        return fallback
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        exp = float(payload["exp"])
+        if math.isfinite(exp) and exp > time.time():
+            return max(time.time(), exp - _TOKEN_EXPIRY_BUFFER_S)
+    except Exception:
+        pass
+    return fallback
 
 
 def _as_float(value) -> float | None:
@@ -128,29 +151,48 @@ async def _request(
                             url, body[:120],
                         )
                         return None, 200
-                if resp.status == 429 or resp.status >= 500:
+                if resp.status == 429:
                     retry_after = resp.headers.get("Retry-After")
-                    delay = _retry_delay(attempt, retry_after)
-                    if delay is None:
-                        # Only a repeated 429 WITHOUT Retry-After means the
-                        # daily quota is exhausted. If the server asked us to
-                        # retry later, locking requests until midnight would
-                        # skip the whole day for a transient rate limit.
-                        if resp.status == 429 and retry_after is None and quota is not None:
+                    if retry_after is None:
+                        # Bare 429 = daily quota exhausted. Fail fast on the
+                        # first response instead of burning 3 extra retries.
+                        if quota is not None:
                             quota.set_quota_blocked_until(_next_midnight())
-                            # File write must not run on the event loop.
                             await asyncio.to_thread(quota.persist_quota_state)
                             _LOGGER.warning(
-                                "Datadis: repeated 429 without Retry-After — "
-                                "assuming daily quota exhausted until %s",
+                                "Datadis: 429 without Retry-After — "
+                                "daily quota exhausted, skipping requests until %s",
                                 datetime.datetime.fromtimestamp(
                                     quota.quota_blocked_until(), MADRID_TZ
                                 ).isoformat(),
                             )
                         else:
-                            _LOGGER.warning(
-                                "Datadis %s → %s after %d retries", url, resp.status, attempt
-                            )
+                            _LOGGER.warning("Datadis %s → 429 without Retry-After", url)
+                        return None, 429
+                    if attempt >= _MAX_429_RETRIES:
+                        _LOGGER.warning(
+                            "Datadis %s → 429 with Retry-After persisted after %d retry",
+                            url,
+                            attempt,
+                        )
+                        return None, 429
+                    delay = _retry_delay(attempt, retry_after)
+                    if delay is None:
+                        return None, 429
+                    delay = min(delay, _MAX_RETRY_AFTER_429)
+                    _LOGGER.debug(
+                        "Datadis %s → 429, retrying once in %.1fs", url, delay
+                    )
+                    await _sleep(delay)
+                    attempt += 1
+                    continue
+                if resp.status >= 500:
+                    retry_after = resp.headers.get("Retry-After")
+                    delay = _retry_delay(attempt, retry_after)
+                    if delay is None:
+                        _LOGGER.warning(
+                            "Datadis %s → %s after %d retries", url, resp.status, attempt
+                        )
                         return None, resp.status
                     _LOGGER.debug(
                         "Datadis %s → %s, retrying in %.1fs", url, resp.status, delay
@@ -179,13 +221,13 @@ async def _request(
 
 
 async def _login_with_reason(
-    session: aiohttp.ClientSession, username: str, password: str
+    session: aiohttp.ClientSession, username: str, password: str, quota=None
 ) -> tuple[str | None, str | None]:
     """POST credentials to Datadis; return (token, None) or (None, error_reason).
 
     The error reason mirrors the health signals used by the repair issues:
     "auth" when Datadis rejects the credentials (401/403), "quota" for a
-    persistent 429 and "network" for connectivity failures, server errors or
+    429 and "network" for connectivity failures, server errors or
     an unexpected (HTML/empty) body. Distinguishing them keeps a network
     outage from triggering a password reauthentication prompt.
     """
@@ -203,7 +245,23 @@ async def _login_with_reason(
                         return None, "network"
                     return body, None
                 text = await resp.text()
-                if resp.status >= 500 or resp.status == 429:
+                if resp.status == 429:
+                    retry_after = resp.headers.get("Retry-After")
+                    if retry_after is None:
+                        if quota is not None:
+                            quota.set_quota_blocked_until(_next_midnight())
+                            await asyncio.to_thread(quota.persist_quota_state)
+                        _LOGGER.error("Datadis login failed (429 without Retry-After): %s", redact_url(text[:200]))
+                        return None, "quota"
+                    if attempt < _MAX_429_RETRIES:
+                        delay = _retry_delay(attempt, retry_after)
+                        if delay is not None:
+                            await _sleep(min(delay, _MAX_RETRY_AFTER_429))
+                            attempt += 1
+                            continue
+                    _LOGGER.error("Datadis login failed (429): %s", redact_url(text[:200]))
+                    return None, "quota"
+                if resp.status >= 500:
                     delay = _retry_delay(attempt, resp.headers.get("Retry-After"))
                     if delay is not None:
                         await _sleep(delay)
@@ -212,8 +270,6 @@ async def _login_with_reason(
                 _LOGGER.error("Datadis login failed (%s): %s", resp.status, redact_url(text[:200]))
                 if resp.status in (401, 403):
                     return None, "auth"
-                if resp.status == 429:
-                    return None, "quota"
                 return None, "network"
         except asyncio.CancelledError:
             raise
@@ -336,12 +392,14 @@ class Datadis:
         self._session: aiohttp.ClientSession | None = session
         self._owns_session: bool = session is None
         self._token: str | None = None
+        self._token_expires_at: float = 0.0
         # Last fetch health signal for the repair flows: None (healthy),
         # "auth" (login/token rejected), "quota" (daily quota exhausted),
         # "network" (endpoint unreachable / repeated server errors).
         self.last_error: str | None = None
         self._login_error: str | None = None
         self._quota_blocked_until: float = 0.0
+        self._last_fetch_at: float = 0.0
 
     async def _ensure_session(self) -> aiohttp.ClientSession:
         """Return the active ClientSession, creating one via HA if needed."""
@@ -366,43 +424,77 @@ class Datadis:
         """Record the daily quota hold-off window for this entry."""
         self._quota_blocked_until = blocked_until
 
+    def last_fetch_at(self) -> float:
+        """Unix timestamp of the last completed/rate-limited Datadis fetch."""
+        return self._last_fetch_at
+
+    def cooldown_remaining(self, min_interval_s: float = MIN_FETCH_INTERVAL_S) -> float:
+        """Seconds remaining before another non-forced Datadis fetch is allowed."""
+        if self._last_fetch_at <= 0:
+            return 0.0
+        return max(0.0, (self._last_fetch_at + min_interval_s) - time.time())
+
     def _quota_state_path(self) -> str:
         return f"{self.user_files_path}/datadis_quota_state.json"
 
     def persist_quota_state(self) -> None:
-        """Persist the quota window so restarts/reloads don't re-burn quota.
+        """Persist quota window, fetch cooldown, and valid JWT across restarts.
 
         Blocking on purpose: callers run it off the event loop
-        (``asyncio.to_thread``). The write is atomic (tmp + replace) so a
-        crash mid-write cannot leave a truncated JSON that load_quota_state
-        would silently ignore.
+        (``asyncio.to_thread``). Written atomically with 0600 permissions so
+        the cached JWT is not world-readable.
         """
         if not self.user_files_path:
             return
         path = self._quota_state_path()
         tmp_path = f"{path}.tmp"
+        payload = {
+            "blocked_until": self._quota_blocked_until,
+            "last_fetch_at": self._last_fetch_at,
+        }
+        if self._token and self._token_expires_at > time.time():
+            payload["token"] = self._token
+            payload["token_expires_at"] = self._token_expires_at
         try:
-            with open(tmp_path, "w") as f:
-                json.dump({"blocked_until": self._quota_blocked_until}, f)
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(payload, f)
                 f.flush()
                 os.fsync(f.fileno())
+            os.chmod(tmp_path, 0o600)
             os.replace(tmp_path, path)
         except OSError as err:
             _LOGGER.debug("Datadis: could not persist quota state: %s", err)
 
     def load_quota_state(self) -> None:
-        """Restore the quota window after a restart/reload."""
+        """Restore quota window, fetch cooldown, and unexpired JWT after restart."""
         if not self.user_files_path:
             return
         blocked_until = 0.0
+        last_fetch_at = 0.0
+        token = None
+        token_expires_at = 0.0
         try:
             with open(self._quota_state_path()) as f:
                 data = json.load(f)
             if isinstance(data, dict):
                 blocked_until = float(data.get("blocked_until", 0.0))
+                last_fetch_at = float(data.get("last_fetch_at", 0.0) or 0.0)
+                raw_tok = data.get("token")
+                raw_exp = float(data.get("token_expires_at", 0.0) or 0.0)
+                if isinstance(raw_tok, str) and raw_tok and raw_exp > time.time():
+                    token = raw_tok
+                    token_expires_at = raw_exp
         except (OSError, ValueError, TypeError):
             blocked_until = 0.0
+            last_fetch_at = 0.0
+            token = None
+            token_expires_at = 0.0
         self._quota_blocked_until = blocked_until
+        self._last_fetch_at = last_fetch_at
+        if token is not None and not self._token:
+            self._token = token
+            self._token_expires_at = token_expires_at
         if time.time() < self._quota_blocked_until:
             _LOGGER.info(
                 "Datadis: quota window restored, requests skipped until %s",
@@ -419,20 +511,32 @@ class Datadis:
             _LOGGER.debug("Datadis: quota window active, skipping login")
             self._login_error = "quota"
             return False
-        if self._token:
+        if self._token and (
+            self._token_expires_at == 0.0 or time.time() < self._token_expires_at
+        ):
             self._login_error = None
             return True
+        self._token = None
+        self._token_expires_at = 0.0
         session = await self._ensure_session()
         token, reason = await _login_with_reason(
-            session, self.username or "", self.password or ""
+            session, self.username or "", self.password or "", quota=self
         )
         self._login_error = reason
         if token:
             self._token = token
+            self._token_expires_at = _decode_jwt_exp(token)
+            await asyncio.to_thread(self.persist_quota_state)
             return True
         return False
 
-    async def consumptions(self, start_date: datetime.date, end_date: datetime.date) -> dict:
+    async def consumptions(
+        self,
+        start_date: datetime.date,
+        end_date: datetime.date,
+        *,
+        respect_cooldown: bool = False,
+    ) -> dict:
         """Fetch hourly consumption from Datadis for the given date range.
 
         Returns {unix_timestamp: {'value': kwh, 'reading_type': 'R'|'E'}}
@@ -450,6 +554,15 @@ class Datadis:
         if time.time() < self._quota_blocked_until:
             _LOGGER.debug("Datadis: daily quota window active, skipping consumption fetch")
             self.last_error = "quota"
+            return {}
+
+        if respect_cooldown and self.cooldown_remaining() > 0:
+            _LOGGER.info(
+                "Datadis: last fetch %.1fh ago (< %.0fh cooldown), skipping redundant request",
+                (time.time() - self._last_fetch_at) / 3600.0,
+                MIN_FETCH_INTERVAL_S / 3600.0,
+            )
+            self.last_error = None
             return {}
 
         if not await self._ensure_token():
@@ -472,10 +585,15 @@ class Datadis:
         # On 401 the token may have expired — refresh once (not on 429 rate-limit)
         if data is None and status == 401:
             self._token = None
+            self._token_expires_at = 0.0
             if not await self._ensure_token():
                 self.last_error = self._login_error or "auth"
                 return {}
             data, status = await self._request(self._token, _URL_CONSUMPTION, params)
+
+        if status == 200 or status == 429:
+            self._last_fetch_at = time.time()
+            await asyncio.to_thread(self.persist_quota_state)
 
         if data is None:
             # empty-but-successful payloads parse to [] / {"timeCurve": []}

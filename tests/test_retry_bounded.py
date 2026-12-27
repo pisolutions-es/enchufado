@@ -54,7 +54,8 @@ async def test_request_with_persistent_429_plus_retry_after_terminates(monkeypat
 
     assert result == {}
     assert client.last_error == "quota"
-    assert len([c for c in fake["calls"] if c["method"] == "GET"]) == datadis._MAX_RETRIES + 1
+    # 429 with Retry-After is bounded tightly to _MAX_429_RETRIES (1 retry = 2 calls max)
+    assert len([c for c in fake["calls"] if c["method"] == "GET"]) == datadis._MAX_429_RETRIES + 1
 
 
 async def test_persistent_429_with_retry_after_does_not_lock_the_daily_quota(
@@ -105,4 +106,4 @@ async def test_login_with_persistent_429_plus_retry_after_terminates(monkeypatch
 
     assert token is None
     posts = [c for c in fake["calls"] if c["method"] == "POST"]
-    assert len(posts) == datadis._MAX_RETRIES + 1
+    assert len(posts) == datadis._MAX_429_RETRIES + 1

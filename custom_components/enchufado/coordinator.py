@@ -240,11 +240,24 @@ class EnchufadoCoordinator:
                 datadis_start = last_consumption_date + datetime.timedelta(days=1)
 
         if force_update or datadis_start is not None:
-            fetch_from = start_date if force_update else (datadis_start or start_date)
-            _LOGGER.info("Fetching Datadis consumption: %s → %s", fetch_from, end_date)
-            new_consumptions = await self.datadis.consumptions(fetch_from, end_date)
-            if new_consumptions:
-                consumptions.update(new_consumptions)
+            cooldown_fn = getattr(self.datadis, "cooldown_remaining", None)
+            in_cooldown = (
+                not force_update
+                and bool(consumptions)
+                and callable(cooldown_fn)
+                and cooldown_fn() > 0
+            )
+            if in_cooldown:
+                _LOGGER.info(
+                    "Skipping Datadis fetch (cooldown active: %.0fs remaining)",
+                    cooldown_fn(),
+                )
+            else:
+                fetch_from = start_date if force_update else (datadis_start or start_date)
+                _LOGGER.info("Fetching Datadis consumption: %s → %s", fetch_from, end_date)
+                new_consumptions = await self.datadis.consumptions(fetch_from, end_date)
+                if new_consumptions:
+                    consumptions.update(new_consumptions)
 
         # --- Fetch PVPC prices from REE ---
         first_price_date = None
@@ -475,13 +488,19 @@ class EnchufadoCoordinator:
 
         if start_date and consumptions:
             timestamps = sorted(consumptions.keys())
+            # Only drop incomplete days inside a 7-day recent grace window
+            # relative to the latest day in the file. A permanently missing
+            # hour from months ago must never truncate all later history and
+            # trigger daily full-history re-fetches against Datadis quota.
+            last_file_day = datetime.datetime.fromtimestamp(timestamps[-1], MADRID_TZ).date()
+            grace_cutoff = max(start_date, last_file_day - datetime.timedelta(days=7))
             previous_day = datetime.datetime.fromtimestamp(timestamps[0], MADRID_TZ).date()
             hours = 0
             for ts in timestamps:
                 day = datetime.datetime.fromtimestamp(ts, MADRID_TZ).date()
                 if day == previous_day:
                     hours += 1
-                elif previous_day < start_date or hours == madrid_day_hours(previous_day):
+                elif previous_day < grace_cutoff or hours == madrid_day_hours(previous_day):
                     previous_day = day
                     hours = 1
                 else:
@@ -492,12 +511,7 @@ class EnchufadoCoordinator:
                     }
                     break
             else:
-                # The completeness check above only runs when the day changes,
-                # so the LAST day of the file was never validated: a day left
-                # partial by the distributor (e.g. published only up to 14:00)
-                # was accepted as complete, and the next import resumed at
-                # last_day + 1, leaving those hours missing forever.
-                if previous_day >= start_date and hours != madrid_day_hours(previous_day):
+                if previous_day >= grace_cutoff and hours != madrid_day_hours(previous_day):
                     _LOGGER.info(
                         "%s: last stored day %s has %d hours — dropping it so the "
                         "next import re-fetches the missing ones",
