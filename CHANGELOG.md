@@ -4,11 +4,27 @@ All notable changes to this fork are documented here. This fork is based on
 [Migux13/enchufado](https://github.com/Migux13/enchufado) (MIT); the v1.x
 releases build on this fork's own [1.0.0-fork](#100-fork--2026-09-17).
 
-## [Unreleased]
+## [1.4.0-fork] - 2026-12-27
 
-Code-review and hardening pass (2026-12) over the 1.3.0-fork integration.
-No entity IDs, statistic IDs, CSV formats or config-entry schema changed.
-Suite: **155 → 183 passed**. Full report in `REVIEW-2026-12.md`.
+Combines the 2026-12 hardening pass (`REVIEW-2026-12.md`, 15 bug fixes) with
+Datadis quota protection, real-time PVPC + 2.0TD tariff sensors, action
+buttons, CI, and a ready-to-use Energy dashboard. Suite: **194 passed**.
+
+### Added
+
+- **Datadis quota protection (`datadis.py`, `coordinator.py`):**
+  - Bare HTTP `429` (without `Retry-After`) now fails fast on attempt 1 (0 retries) and locks `quota_blocked_until` until next Madrid midnight; `429` with `Retry-After` retries at most once (clamped to 60 s). Login `429` also respects and sets the quota window.
+  - Persists the Datadis JWT (with `exp` decoding, `0600` permissions) and `last_fetch_at` in `datadis_quota_state.json`, eliminating redundant logins and startup/reload re-fetches via a 12-hour non-forced cooldown when local data exists.
+  - Limits incomplete-day truncation in `_read_energy_file()` to a 7-day recent grace window so a permanently missing hour from months ago never wipes history and triggers daily full-history Datadis re-fetches.
+  - Exposes `datadis_last_fetch_at` and `datadis_cooldown_remaining_s` in `diagnostics.py`.
+- **Spanish 2.0TD tariff engine & live PVPC (`tariff.py`, `sensor.py`, `button.py`):**
+  - 8 native sensors attached to the `Enchufado` device: `pvpc_price`, `tariff_period` (`p1`/`p2`/`p3` with weekends & Spanish national holidays), `pvpc_cheapest_hour` (with `best_2h_window`/`best_3h_window`), `current_bill`, `projected_bill`, `monthly_consumption` (with P1/P2/P3 breakdown), `p3_valley_share`, and `last_data_date`.
+  - Live today/tomorrow PVPC caching (`pvpc_live_cache.json`) via ESIOS/REE at startup, 20:20 & 20:45 Madrid, and hourly `:00:05` local state ticks — **0 Datadis calls**.
+  - 3 diagnostic buttons (`import_data`, `refresh_pvpc`, `reprocess_data`).
+  - Legacy `enchufado.current_bill` state and `number.enchufado_facturas_a_mostrar` remain 100% backwards-compatible.
+- **CI & Observatory dashboard:** Added `.github/workflows/ci.yml` (`pytest`, `hacs/action`, `hassfest`) and `dashboards/enchufado.yaml`.
+
+### Included from 2026-12 review pass (`REVIEW-2026-12.md`)
 
 ### Fixed
 

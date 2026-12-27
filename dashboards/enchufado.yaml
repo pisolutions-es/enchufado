@@ -1,0 +1,165 @@
+# =============================================================================
+# Enchufado - Energy & PVPC Observatory Dashboard (v1.4.0-fork)
+# =============================================================================
+# Modern Home Assistant Sections dashboard for Enchufado (Spanish UI entity IDs).
+#
+# HOW TO USE:
+#   Settings -> Dashboards -> Add dashboard -> Empty dashboard ->
+#   Edit dashboard -> Raw configuration editor -> paste from `title:` down.
+#
+# OPTIONAL CARDS:
+#   ApexCharts cards require HACS + apexcharts-card. Native HA cards
+#   (heading, tile, gauge, entities, markdown, statistics-graph) work out of the box.
+# =============================================================================
+
+title: Energía PVPC
+views:
+  - title: Energía PVPC
+    path: energia-pvpc
+    icon: mdi:flash
+    type: sections
+    max_columns: 3
+    sections:
+      # ----------------------------------------------- 1. Real-time PVPC & 2.0TD
+      - type: grid
+        cards:
+          - type: heading
+            heading: Precio PVPC en vivo (2.0TD)
+            heading_style: title
+            icon: mdi:lightning-bolt
+          - type: tile
+            entity: sensor.enchufado_precio_pvpc
+            name: Precio actual
+            color: amber
+          - type: tile
+            entity: sensor.enchufado_tramo_tarifario
+            name: Tramo tarifario
+            color: green
+          - type: tile
+            entity: sensor.enchufado_precio_pvpc_mas_barato
+            name: Próxima hora más barata
+            color: light-green
+          - type: markdown
+            title: Ventanas óptimas de consumo
+            content: |
+              {% set p = 'sensor.enchufado_precio_pvpc' %}
+              {% set c = 'sensor.enchufado_precio_pvpc_mas_barato' %}
+              - **Hoy:** mín `{{ state_attr(p, 'today_min') }}` € (`{{ state_attr(p, 'cheapest_hour') }}`) · media `{{ state_attr(p, 'today_mean') }}` € · máx `{{ state_attr(p, 'today_max') }}` €
+              - **Próxima hora barata:** `{{ state_attr(c, 'next_cheapest_hour') }}` (`{{ state_attr(c, 'next_cheapest_price') }} €/kWh`)
+              - **Mejor bloque 2 h:** `{{ state_attr(c, 'best_2h_window') or '—' }}` · **3 h:** `{{ state_attr(c, 'best_3h_window') or '—' }}`
+              - **Mañana publicado:** {{ 'Sí (media ' ~ state_attr(p, 'tomorrow_mean') ~ ' €/kWh)' if state_attr(p, 'tomorrow_available') else 'Disponible tras las 20:15' }}
+
+      # ----------------------------------------------- 2. PVPC Curve (ApexCharts)
+      - type: grid
+        cards:
+          - type: heading
+            heading: Curva PVPC · Hoy y mañana
+            heading_style: title
+            icon: mdi:chart-areaspline
+          - type: custom:apexcharts-card
+            header:
+              title: Precio PVPC horario (€/kWh)
+              show: true
+              show_states: true
+              colorize_states: true
+            graph_span: 48h
+            span:
+              start: day
+            now:
+              show: true
+              label: Ahora
+            series:
+              - entity: sensor.enchufado_precio_pvpc
+                name: PVPC (€/kWh)
+                type: column
+                color: "#38bdf8"
+                data_generator: |
+                  const today = entity.attributes.today_prices || [];
+                  const tomorrow = entity.attributes.tomorrow_prices || [];
+                  return [...today, ...tomorrow].map((p) => [
+                    new Date(p.time).getTime(),
+                    Number(p.price),
+                  ]);
+            apex_config:
+              chart:
+                height: 280
+              plotOptions:
+                bar:
+                  borderRadius: 4
+                  columnWidth: "70%"
+              yaxis:
+                min: 0
+                decimalsInSeries: 3
+                title:
+                  text: "€/kWh"
+              xaxis:
+                type: datetime
+
+      # ----------------------------------------- 3. Bill projection & Valley %
+      - type: grid
+        cards:
+          - type: heading
+            heading: Factura y consumo del mes
+            heading_style: title
+            icon: mdi:receipt-text-outline
+          - type: tile
+            entity: sensor.enchufado_factura_actual
+            name: Factura acumulada
+            color: deep-orange
+          - type: tile
+            entity: sensor.enchufado_proyeccion_factura_fin_de_mes
+            name: Proyección fin de mes
+            color: red
+          - type: tile
+            entity: sensor.enchufado_consumo_mensual
+            name: Consumo del mes
+            color: blue
+          - type: gauge
+            entity: sensor.enchufado_consumo_en_valle
+            name: "% Consumo en Valle (P3)"
+            min: 0
+            max: 100
+            needle: true
+            severity:
+              red: 0
+              yellow: 35
+              green: 50
+          - type: markdown
+            title: Reparto por tramos (mes actual)
+            content: |
+              {% set e = 'sensor.enchufado_consumo_mensual' %}
+              - 🟢 **Valle (P3):** {{ state_attr(e, 'p3_kwh') }} kWh (**{{ state_attr(e, 'p3_pct') }}%**)
+              - 🟡 **Llano (P2):** {{ state_attr(e, 'p2_kwh') }} kWh (**{{ state_attr(e, 'p2_pct') }}%**)
+              - 🔴 **Punta (P1):** {{ state_attr(e, 'p1_kwh') }} kWh (**{{ state_attr(e, 'p1_pct') }}%**)
+              - **Precio medio efectivo:** {{ state_attr(e, 'avg_price_kwh') }} €/kWh
+
+      # ----------------------------------------- 4. CNMC Bill history & control
+      - type: grid
+        cards:
+          - type: heading
+            heading: Histórico CNMC y control
+            heading_style: title
+            icon: mdi:cash-multiple
+          - type: markdown
+            title: Facturas simuladas (CNMC)
+            content: |
+              **Última factura: {{ states('enchufado.current_bill') }}**
+              {%- set bills = state_attr('enchufado.current_bill', 'bills') or [] %}
+              {%- for b in bills | reverse %}
+              - **{{ b.start[0:7] }}** ({{ b.start }} → {{ b.end }}) — **{{ '%.2f'|format(b.total_cost) }} €** · energía {{ '%.2f'|format(b.energy_cost) }} € · potencia {{ '%.2f'|format(b.power_cost) }} € · {{ '%.0f'|format(b.total_consumption) }} kWh
+              {%- endfor %}
+          - type: entities
+            title: Estado y controles
+            show_header_toggle: false
+            entities:
+              - entity: sensor.enchufado_ultimo_dato_datadis
+                name: Último dato Datadis
+              - entity: number.enchufado_facturas_a_mostrar
+                name: Facturas a mostrar
+              - type: divider
+              - entity: button.enchufado_actualizar_precios_pvpc
+                name: Actualizar precios PVPC (sin cuota Datadis)
+              - entity: button.enchufado_importar_datos_de_energia
+                name: Importar datos de energía
+              - entity: button.enchufado_reprocesar_estadisticas
+                name: Reprocesar estadísticas

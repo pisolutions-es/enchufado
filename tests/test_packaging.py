@@ -138,5 +138,17 @@ def test_required_keys_still_present(manifest):
     assert manifest["dependencies"] == ["recorder"]
 
 
-def test_version_is_1_3_0_fork(manifest):
-    assert manifest["version"] == "1.3.0-fork"
+def test_version_is_1_4_0_fork(manifest):
+    assert manifest["version"] == "1.4.0-fork"
+
+
+def test_shipped_dashboard_yaml_is_valid():
+    import yaml
+
+    dash_path = os.path.join(ROOT, "dashboards", "enchufado.yaml")
+    assert os.path.exists(dash_path)
+    with open(dash_path, encoding="utf-8") as fh:
+        data = yaml.safe_load(fh)
+    assert isinstance(data, dict)
+    assert data.get("views")
+    assert data["views"][0].get("sections")
