@@ -70,16 +70,26 @@ views:
               label: Ahora
             series:
               - entity: sensor.enchufado_precio_pvpc
-                name: PVPC (€/kWh)
+                name: Valle (P3)
                 type: column
-                color: "#38bdf8"
+                color: "#22c55e"
                 data_generator: |
-                  const today = entity.attributes.today_prices || [];
-                  const tomorrow = entity.attributes.tomorrow_prices || [];
-                  return [...today, ...tomorrow].map((p) => [
-                    new Date(p.time).getTime(),
-                    Number(p.price),
-                  ]);
+                  const all = [...(entity.attributes.today_prices || []), ...(entity.attributes.tomorrow_prices || [])];
+                  return all.filter((p) => p.period === 'p3').map((p) => [new Date(p.time).getTime(), Number(p.price)]);
+              - entity: sensor.enchufado_precio_pvpc
+                name: Llano (P2)
+                type: column
+                color: "#f59e0b"
+                data_generator: |
+                  const all = [...(entity.attributes.today_prices || []), ...(entity.attributes.tomorrow_prices || [])];
+                  return all.filter((p) => p.period === 'p2').map((p) => [new Date(p.time).getTime(), Number(p.price)]);
+              - entity: sensor.enchufado_precio_pvpc
+                name: Punta (P1)
+                type: column
+                color: "#ef4444"
+                data_generator: |
+                  const all = [...(entity.attributes.today_prices || []), ...(entity.attributes.tomorrow_prices || [])];
+                  return all.filter((p) => p.period === 'p1').map((p) => [new Date(p.time).getTime(), Number(p.price)]);
             apex_config:
               chart:
                 height: 280
@@ -146,7 +156,7 @@ views:
               **Última factura: {{ states('enchufado.current_bill') }}**
               {%- set bills = state_attr('enchufado.current_bill', 'bills') or [] %}
               {%- for b in bills | reverse %}
-              - **{{ b.start[0:7] }}** ({{ b.start }} → {{ b.end }}) — **{{ '%.2f'|format(b.total_cost) }} €** · energía {{ '%.2f'|format(b.energy_cost) }} € · potencia {{ '%.2f'|format(b.power_cost) }} € · {{ '%.0f'|format(b.total_consumption) }} kWh
+              - **{{ b.start[0:7] }}** ({{ b.start }} → {{ b.end }}) — **{{ '%.2f'|format(b.total_cost | float(0)) }} €** · energía {{ '%.2f'|format(b.energy_cost | float(0)) }} € · potencia {{ '%.2f'|format(b.power_cost | float(0)) }} € · {{ '%.0f'|format(b.total_consumption | float(0)) }} kWh
               {%- endfor %}
           - type: entities
             title: Estado y controles

@@ -8,7 +8,7 @@ releases build on this fork's own [1.0.0-fork](#100-fork--2026-09-17).
 
 Combines the 2026-12 hardening pass (`REVIEW-2026-12.md`, 15 bug fixes) with
 Datadis quota protection, real-time PVPC + 2.0TD tariff sensors, action
-buttons, CI, and a ready-to-use Energy dashboard. Suite: **194 passed**.
+buttons, CI, and a ready-to-use Energy dashboard. Suite: **196 passed**.
 
 ### Added
 

@@ -26,9 +26,34 @@ def test_tariff_period_weekday_weekend_and_holidays():
     assert tariff_period(datetime.datetime(2026, 12, 26, 12, 0, tzinfo=MADRID_TZ)) == "p3"
     assert tariff_period(datetime.datetime(2026, 12, 26, 20, 0, tzinfo=MADRID_TZ)) == "p3"
 
-    # Friday 2026-12-25 (Christmas national holiday) -> P3 all day
+    # Friday 2026-12-25 (Christmas national holiday) -> P3 all day, next change Monday 08:00 (80h ahead!)
     assert tariff_period(datetime.datetime(2026, 12, 25, 11, 0, tzinfo=MADRID_TZ)) == "p3"
     assert tariff_period(datetime.datetime(2026, 12, 25, 19, 0, tzinfo=MADRID_TZ)) == "p3"
+    from custom_components.enchufado.tariff import next_period_change
+
+    assert next_period_change(datetime.datetime(2026, 12, 25, 0, 0, tzinfo=MADRID_TZ)) == ("p2", "08:00")
+
+
+def test_dst_spring_forward_and_fall_back_windows():
+    from custom_components.enchufado.tariff import compute_live_pvpc_summary
+
+    # Spring-forward 2026-03-29 (23h day: 01:00+01 -> 03:00+02)
+    spring = datetime.date(2026, 3, 29)
+    base_s = madrid_timestamp(spring)
+    prices_s = {base_s + i * 3600: (0.05 if i in (1, 2) else 0.20) for i in range(23)}
+    s_sum = compute_live_pvpc_summary(prices_s, datetime.datetime(2026, 3, 29, 0, 10, tzinfo=MADRID_TZ))
+    # Hour 1 (01:00+01) + Hour 2 (03:00+02) -> ends at 04:00 (never non-existent 02:00!)
+    assert s_sum["best_2h_window"] == "01:00–04:00"
+
+    # Fall-back 2026-10-25 (25h day: repeated 02:00+02 then 02:00+01)
+    fall = datetime.date(2026, 10, 25)
+    base_f = madrid_timestamp(fall)
+    prices_f = {base_f + i * 3600: (0.04 if i in (2, 3) else 0.20) for i in range(25)}
+    # At second 02:00 (fold=1, index 3), past 02:00+02 (index 2) must NOT be treated as upcoming!
+    now_fold1 = datetime.datetime.fromtimestamp(base_f + 3 * 3600 + 600, MADRID_TZ)
+    f_sum = compute_live_pvpc_summary(prices_f, now_fold1)
+    assert f_sum["next_cheapest_hour"] == "02:00"
+    assert f_sum["best_2h_window"] == "02:00–04:00"
 
 
 def test_live_pvpc_summary_and_cheapest_windows():

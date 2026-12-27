@@ -67,14 +67,12 @@ class EnchufadoButton(ButtonEntity):
         )
 
     async def async_press(self) -> None:
+        from . import _import_task, _reprocess_task
+
         key = self.entity_description.key
         if key == "refresh_pvpc":
             await self._coordinator.async_refresh_live_prices(force=True)
         elif key == "import_data":
-            await self.hass.services.async_call(
-                DOMAIN, "import_energy_data", blocking=False
-            )
+            _import_task(self._entry, force=False)
         elif key == "reprocess_data":
-            await self.hass.services.async_call(
-                DOMAIN, "reprocess_energy_data", blocking=False
-            )
+            _reprocess_task(self._entry)

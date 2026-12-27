@@ -46,8 +46,9 @@ def next_period_change(now_local: datetime.datetime) -> tuple[str, str]:
     """Return (next_period, 'HH:00') for the next 2.0TD period boundary."""
     cur = tariff_period(now_local)
     probe = now_local.replace(minute=0, second=0, microsecond=0)
-    for step in range(1, 72):
-        cand = probe + datetime.timedelta(hours=step)
+    base_ts = int(probe.timestamp())
+    for step in range(1, 168):
+        cand = datetime.datetime.fromtimestamp(base_ts + step * 3600, MADRID_TZ)
         p = tariff_period(cand)
         if p != cur:
             return p, cand.strftime("%H:00")
@@ -55,30 +56,31 @@ def next_period_change(now_local: datetime.datetime) -> tuple[str, str]:
 
 
 def _best_contiguous_window(
-    items: list[tuple[datetime.datetime, float]], width: int
+    items: list[tuple[int, datetime.datetime, float]], width: int
 ) -> str | None:
     """Return 'HH:00–HH:00' for the lowest-average contiguous *width*-hour block."""
     if len(items) < width:
         return None
     best_avg = None
-    best_start = None
+    best_start_ts = None
+    best_start_dt = None
     for i in range(len(items) - width + 1):
         window = items[i : i + width]
-        # Ensure consecutive hours
         consecutive = all(
-            int((window[j + 1][0] - window[j][0]).total_seconds()) == 3600
+            (window[j + 1][0] - window[j][0]) == 3600
             for j in range(width - 1)
         )
         if not consecutive:
             continue
-        avg = sum(p for _, p in window) / width
+        avg = sum(p for _, _, p in window) / width
         if best_avg is None or avg < best_avg:
             best_avg = avg
-            best_start = window[0][0]
-    if best_start is None:
+            best_start_ts = window[0][0]
+            best_start_dt = window[0][1]
+    if best_start_ts is None or best_start_dt is None:
         return None
-    end_dt = best_start + datetime.timedelta(hours=width)
-    return f"{best_start.strftime('%H:00')}–{end_dt.strftime('%H:00')}"
+    end_dt = datetime.datetime.fromtimestamp(best_start_ts + width * 3600, MADRID_TZ)
+    return f"{best_start_dt.strftime('%H:00')}–{end_dt.strftime('%H:00')}"
 
 
 def compute_live_pvpc_summary(
@@ -99,14 +101,14 @@ def compute_live_pvpc_summary(
     cur_period = tariff_period(now_local)
     next_p, next_change_h = next_period_change(now_local)
 
-    today_items: list[tuple[datetime.datetime, float]] = []
-    tomorrow_items: list[tuple[datetime.datetime, float]] = []
+    today_items: list[tuple[int, datetime.datetime, float]] = []
+    tomorrow_items: list[tuple[int, datetime.datetime, float]] = []
     for ts, price in sorted(live_prices.items()):
         dt_loc = datetime.datetime.fromtimestamp(ts, MADRID_TZ)
         if dt_loc.date() == today:
-            today_items.append((dt_loc, float(price)))
+            today_items.append((ts, dt_loc, float(price)))
         elif dt_loc.date() == tomorrow:
-            tomorrow_items.append((dt_loc, float(price)))
+            tomorrow_items.append((ts, dt_loc, float(price)))
 
     current_price = live_prices.get(cur_ts)
     if current_price is not None:
@@ -114,35 +116,35 @@ def compute_live_pvpc_summary(
 
     today_prices = [
         {"time": d.isoformat(), "price": round(p, 5), "period": tariff_period(d)}
-        for d, p in today_items
+        for _, d, p in today_items
     ]
     tomorrow_prices = [
         {"time": d.isoformat(), "price": round(p, 5), "period": tariff_period(d)}
-        for d, p in tomorrow_items
+        for _, d, p in tomorrow_items
     ]
 
     today_min = today_max = today_mean = None
     cheapest_hour = None
     cheapest_price = None
     if today_items:
-        min_dt, min_val = min(today_items, key=lambda x: x[1])
-        _, max_val = max(today_items, key=lambda x: x[1])
+        _, min_dt, min_val = min(today_items, key=lambda x: x[2])
+        _, _, max_val = max(today_items, key=lambda x: x[2])
         today_min = round(min_val, 5)
         today_max = round(max_val, 5)
-        today_mean = round(sum(p for _, p in today_items) / len(today_items), 5)
+        today_mean = round(sum(p for _, _, p in today_items) / len(today_items), 5)
         cheapest_hour = min_dt.strftime("%H:00")
         cheapest_price = today_min
 
-    # Upcoming hours (current hour onward across today + tomorrow if available)
+    # Upcoming hours using real Unix timestamps (immune to PEP 495 DST fold bugs)
     upcoming = [
-        (d, p)
-        for d, p in (today_items + tomorrow_items)
-        if d >= cur_hour_dt
+        (ts, d, p)
+        for ts, d, p in (today_items + tomorrow_items)
+        if ts >= cur_ts
     ]
     next_cheapest_hour = None
     next_cheapest_price = None
     if upcoming:
-        nc_dt, nc_val = min(upcoming, key=lambda x: x[1])
+        _, nc_dt, nc_val = min(upcoming, key=lambda x: x[2])
         next_cheapest_hour = nc_dt.strftime("%H:00")
         next_cheapest_price = round(nc_val, 5)
 
@@ -167,7 +169,7 @@ def compute_live_pvpc_summary(
         "best_3h_window": _best_contiguous_window(upcoming, 3),
         "tomorrow_available": len(tomorrow_items) >= 23,
         "tomorrow_mean": (
-            round(sum(p for _, p in tomorrow_items) / len(tomorrow_items), 5)
+            round(sum(p for _, _, p in tomorrow_items) / len(tomorrow_items), 5)
             if tomorrow_items
             else None
         ),
@@ -259,7 +261,12 @@ def compute_monthly_analytics(
     if latest_bill is not None:
         b_start = latest_bill.get("start_date")
         b_end = latest_bill.get("end_date")
-        if isinstance(b_start, datetime.date) and isinstance(b_end, datetime.date):
+        if (
+            isinstance(b_start, datetime.date)
+            and isinstance(b_end, datetime.date)
+            and b_start.year == target_year
+            and b_start.month == target_month
+        ):
             billed_days = max(1, (b_end - b_start).days + 1)
             b_month_days = calendar.monthrange(b_start.year, b_start.month)[1]
             daily_avg_cost = round(float(latest_bill["total_cost"]) / billed_days, 2)

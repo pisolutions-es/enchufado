@@ -122,6 +122,31 @@ def _live_pvpc_task(entry, force: bool = False) -> None:
     task.add_done_callback(_on_done)
 
 
+def _reprocess_task(entry) -> None:
+    """Reprocess statistics for a single config entry with overlap protection."""
+    coordinator: EnchufadoCoordinator | None = getattr(entry, "runtime_data", None)
+    if coordinator is None or getattr(coordinator, "_shutdown", False):
+        return
+    if coordinator.import_running:
+        _LOGGER.warning(
+            "reprocess_energy_data ignored: an import is already running, try again later"
+        )
+        return
+    coordinator.import_running = True
+
+    def _clear_running(task, coord=coordinator) -> None:
+        coord.import_running = False
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                _LOGGER.error("Enchufado reprocess failed: %s", exc, exc_info=exc)
+
+    task = entry.async_create_task(
+        coordinator.hass, coordinator.reprocess_energy_data(), "enchufado reprocess"
+    )
+    task.add_done_callback(_clear_running)
+
+
 def _import_task(entry, force: bool = False) -> None:
     """Start an import unless one is already running for this entry.
 
@@ -183,33 +208,8 @@ def _setup_services(hass) -> None:
             _import_task(entry, force=True)
 
     async def _handle_reprocess(call):
-        # reprocess re-reads the CSV and re-publishes statistics: running it
-        # while an import is writing the file would read a half-updated
-        # history and race on the recorder.
         for entry in _loaded_entries(hass):
-            coordinator: EnchufadoCoordinator | None = getattr(entry, "runtime_data", None)
-            if coordinator is None:
-                continue
-            if coordinator.import_running:
-                _LOGGER.warning(
-                    "reprocess_energy_data ignored: an import is already running, try again later"
-                )
-                continue
-            coordinator.import_running = True
-
-            def _clear_running(task, coord=coordinator) -> None:
-                coord.import_running = False
-                if not task.cancelled():
-                    exc = task.exception()
-                    if exc is not None:
-                        _LOGGER.error(
-                            "Enchufado reprocess failed: %s", exc, exc_info=exc
-                        )
-
-            task = entry.async_create_task(
-                hass, coordinator.reprocess_energy_data(), "enchufado reprocess"
-            )
-            task.add_done_callback(_clear_running)
+            _reprocess_task(entry)
 
     async def _delayed_import(entry) -> None:
         await asyncio.sleep(randint(0, 3600))
@@ -230,6 +230,8 @@ def _setup_services(hass) -> None:
             coordinator: EnchufadoCoordinator | None = getattr(entry, "runtime_data", None)
             if coordinator is not None and not getattr(coordinator, "_shutdown", False):
                 coordinator.notify_listeners()
+                # Self-heal if today's PVPC cache is missing (0 HTTP calls when healthy)
+                _live_pvpc_task(entry)
 
     hass.services.async_register(DOMAIN, "import_energy_data", _handle_import)
     hass.services.async_register(DOMAIN, "force_import_energy_data", _handle_force_import)

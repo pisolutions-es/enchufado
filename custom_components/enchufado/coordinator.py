@@ -3,10 +3,12 @@
 Statistics handling and data persistence derived from pvpc_energy by yinyang17
 (https://github.com/yinyang17/pvpc_energy), used under MIT licence.
 """
+import asyncio
 import datetime
 import json
 import logging
 import os
+import tempfile
 from os.path import exists
 from typing import Any, Awaitable, Callable
 
@@ -149,6 +151,7 @@ class EnchufadoCoordinator:
         self._reauth_started: bool = False
         self._shutdown: bool = False
         self._listeners: list[Callable[[], None]] = []
+        self._live_pvpc_lock: asyncio.Lock = asyncio.Lock()
         self.live_prices: dict[int, float] = {}
         self.latest_consumptions: dict[int, dict[str, Any]] = {}
         self.latest_prices: dict[int, float] = {}
@@ -254,19 +257,32 @@ class EnchufadoCoordinator:
         if not self.user_files_path:
             return
         os.makedirs(self.user_files_path, exist_ok=True)
-        tmp = f"{self.live_pvpc_cache_file}.tmp"
         today = madrid_today()
         cutoff = madrid_timestamp(today - datetime.timedelta(days=1))
         pruned = {
             str(k): v for k, v in self.live_prices.items() if k >= cutoff
         }
+        tmp = None
         try:
-            with open(tmp, "w", encoding="utf-8") as fh:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=self.user_files_path,
+                prefix=".pvpc_live_cache.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp = fh.name
                 json.dump(pruned, fh)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, self.live_pvpc_cache_file)
         except OSError as err:
+            if tmp and exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
             _LOGGER.debug("Could not persist live PVPC cache: %s", err)
 
     async def async_refresh_live_prices(self, force: bool = False) -> bool:
@@ -276,39 +292,40 @@ class EnchufadoCoordinator:
         """
         if not self.esios_token or self._shutdown:
             return False
-        now_local = datetime.datetime.now(MADRID_TZ)
-        today = now_local.date()
-        tomorrow = today + datetime.timedelta(days=1)
+        async with self._live_pvpc_lock:
+            now_local = datetime.datetime.now(MADRID_TZ)
+            today = now_local.date()
+            tomorrow = today + datetime.timedelta(days=1)
 
-        if not self.live_prices:
-            await self.hass.async_add_executor_job(self._load_live_pvpc_cache)
+            if not self.live_prices:
+                await self.hass.async_add_executor_job(self._load_live_pvpc_cache)
 
-        today_hours = sum(
-            1
-            for ts in self.live_prices
-            if datetime.datetime.fromtimestamp(ts, MADRID_TZ).date() == today
-        )
-        tomorrow_hours = sum(
-            1
-            for ts in self.live_prices
-            if datetime.datetime.fromtimestamp(ts, MADRID_TZ).date() == tomorrow
-        )
-        after_publish = (now_local.hour, now_local.minute) >= (20, 15)
-        need_today = today_hours < 23
-        need_tomorrow = after_publish and tomorrow_hours < 23
+            today_hours = sum(
+                1
+                for ts in self.live_prices
+                if datetime.datetime.fromtimestamp(ts, MADRID_TZ).date() == today
+            )
+            tomorrow_hours = sum(
+                1
+                for ts in self.live_prices
+                if datetime.datetime.fromtimestamp(ts, MADRID_TZ).date() == tomorrow
+            )
+            after_publish = (now_local.hour, now_local.minute) >= (20, 15)
+            need_today = today_hours < 23
+            need_tomorrow = after_publish and tomorrow_hours < 23
 
-        if not force and not need_today and not need_tomorrow:
-            return False
+            if not force and not need_today and not need_tomorrow:
+                return False
 
-        end_req = tomorrow if (after_publish or force) else today
-        fetched = await self.ree.pvpc(today, end_req)
-        if not fetched:
-            return False
+            end_req = tomorrow if (after_publish or force) else today
+            fetched = await self.ree.pvpc(today, end_req)
+            if not fetched:
+                return False
 
-        self.live_prices.update(fetched)
-        await self.hass.async_add_executor_job(self._save_live_pvpc_cache)
-        self.notify_listeners()
-        return True
+            self.live_prices.update(fetched)
+            await self.hass.async_add_executor_job(self._save_live_pvpc_cache)
+            self.notify_listeners()
+            return True
 
     async def reprocess_energy_data(self) -> None:
         """Rebuild consumption/cost statistics from the locally stored data."""

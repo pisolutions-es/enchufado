@@ -112,9 +112,9 @@ def test_old_incomplete_day_does_not_truncate_months_of_history(tmp_path):
     recent_day = today - datetime.timedelta(days=3)
 
     lines = ["date,timestamp,consumption,price,reading_type\n"]
-    # Old day with ONLY 23 hours (permanently missing 1 hour)
+    # Old day with ONLY 20 hours (always incomplete even on 23h DST days)
     base_old = madrid_timestamp(old_day)
-    for h in range(23):
+    for h in range(20):
         lines.append(f"01/01/2026 {h:02d},{base_old + h * 3600},0.5,0.10,R\n")
     # Recent complete day (24 hours)
     base_rec = madrid_timestamp(recent_day)
@@ -126,4 +126,15 @@ def test_old_incomplete_day_does_not_truncate_months_of_history(tmp_path):
     consumptions, _ = EnchufadoCoordinator._read_energy_file(str(csv_path), start_date)
     # Recent day MUST survive instead of being truncated by the 40-day-old gap!
     assert base_rec in consumptions
-    assert len(consumptions) == 23 + 24
+    assert len(consumptions) == 20 + 24
+
+
+def test_load_quota_state_restores_quota_last_error(tmp_path):
+    """Restoring an active quota block after restart must preserve last_error='quota'."""
+    c1 = Datadis(None, str(tmp_path), "u", "p", "ES0021", "8", 5)
+    c1.set_quota_blocked_until(time.time() + 3600)
+    c1.persist_quota_state()
+
+    c2 = Datadis(None, str(tmp_path), "u", "p", "ES0021", "8", 5)
+    c2.load_quota_state()
+    assert c2.last_error == "quota"

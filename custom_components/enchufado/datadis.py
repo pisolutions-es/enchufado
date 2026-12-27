@@ -259,6 +259,9 @@ async def _login_with_reason(
                             await _sleep(min(delay, _MAX_RETRY_AFTER_429))
                             attempt += 1
                             continue
+                    if quota is not None:
+                        quota._last_fetch_at = time.time()
+                        await asyncio.to_thread(quota.persist_quota_state)
                     _LOGGER.error("Datadis login failed (429): %s", redact_url(text[:200]))
                     return None, "quota"
                 if resp.status >= 500:
@@ -496,6 +499,7 @@ class Datadis:
             self._token = token
             self._token_expires_at = token_expires_at
         if time.time() < self._quota_blocked_until:
+            self.last_error = "quota"
             _LOGGER.info(
                 "Datadis: quota window restored, requests skipped until %s",
                 datetime.datetime.fromtimestamp(self._quota_blocked_until, MADRID_TZ).isoformat(),
@@ -587,6 +591,8 @@ class Datadis:
             self._token = None
             self._token_expires_at = 0.0
             if not await self._ensure_token():
+                # Purge the rejected JWT from disk so it isn't reloaded on restart
+                await asyncio.to_thread(self.persist_quota_state)
                 self.last_error = self._login_error or "auth"
                 return {}
             data, status = await self._request(self._token, _URL_CONSUMPTION, params)
