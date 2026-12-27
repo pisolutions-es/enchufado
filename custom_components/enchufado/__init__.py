@@ -45,6 +45,7 @@ async def async_setup_entry(hass, entry) -> bool:
         hass.config.path(DOMAIN),
         coordinator.user_files_path,
         coordinator.datadis,
+        coordinator,
     )
 
     entry.async_on_unload(entry.add_update_listener(options_update_listener))
@@ -53,10 +54,16 @@ async def async_setup_entry(hass, entry) -> bool:
 
     _setup_services(hass)
     _import_task(entry)
+    _live_pvpc_task(entry)
     return True
 
 
-def _prepare_data_dir(base_path: str, data_path: str, datadis: Datadis) -> None:
+def _prepare_data_dir(
+    base_path: str,
+    data_path: str,
+    datadis: Datadis,
+    coordinator: EnchufadoCoordinator | None = None,
+) -> None:
     """Create this entry's data directory and adopt the pre-refactor files.
 
     Blocking on purpose: callers run it in the executor. Before the per-entry
@@ -90,6 +97,29 @@ def _prepare_data_dir(base_path: str, data_path: str, datadis: Datadis) -> None:
                 else:
                     _LOGGER.info("Enchufado: adopted legacy data file %s", name)
     datadis.load_quota_state()
+    if coordinator is not None:
+        coordinator.load_local_snapshots()
+
+
+def _live_pvpc_task(entry, force: bool = False) -> None:
+    """Refresh live today/tomorrow PVPC prices in the background (0 Datadis calls)."""
+    coordinator: EnchufadoCoordinator | None = getattr(entry, "runtime_data", None)
+    if coordinator is None or getattr(coordinator, "_shutdown", False):
+        return
+    if not coordinator.esios_token:
+        return
+
+    async def _run() -> None:
+        await coordinator.async_refresh_live_prices(force=force)
+
+    def _on_done(task) -> None:
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                _LOGGER.debug("Enchufado live PVPC refresh failed: %s", exc)
+
+    task = entry.async_create_task(coordinator.hass, _run(), "enchufado live pvpc")
+    task.add_done_callback(_on_done)
 
 
 def _import_task(entry, force: bool = False) -> None:
@@ -191,13 +221,34 @@ def _setup_services(hass) -> None:
         for entry in _loaded_entries(hass):
             entry.async_create_task(hass, _delayed_import(entry), "enchufado scheduled import")
 
+    async def _handle_live_pvpc_schedule(now):
+        for entry in _loaded_entries(hass):
+            _live_pvpc_task(entry)
+
+    async def _handle_hourly_tick(now):
+        for entry in _loaded_entries(hass):
+            coordinator: EnchufadoCoordinator | None = getattr(entry, "runtime_data", None)
+            if coordinator is not None and not getattr(coordinator, "_shutdown", False):
+                coordinator.notify_listeners()
+
     hass.services.async_register(DOMAIN, "import_energy_data", _handle_import)
     hass.services.async_register(DOMAIN, "force_import_energy_data", _handle_force_import)
     hass.services.async_register(DOMAIN, "reprocess_energy_data", _handle_reprocess)
     unsub_tracker = async_track_time_change(
         hass, _handle_scheduled_import, hour=6, minute=30, second=0
     )
-    hass.data.setdefault(DOMAIN, {})["unsub_tracker"] = unsub_tracker
+    unsub_pvpc_2020 = async_track_time_change(
+        hass, _handle_live_pvpc_schedule, hour=20, minute=20, second=0
+    )
+    unsub_pvpc_2045 = async_track_time_change(
+        hass, _handle_live_pvpc_schedule, hour=20, minute=45, second=0
+    )
+    unsub_hourly = async_track_time_change(
+        hass, _handle_hourly_tick, minute=0, second=5
+    )
+    domain_data = hass.data.setdefault(DOMAIN, {})
+    domain_data["unsub_tracker"] = unsub_tracker
+    domain_data["unsub_extra_trackers"] = [unsub_pvpc_2020, unsub_pvpc_2045, unsub_hourly]
 
 
 async def options_update_listener(hass, config_entry):
@@ -239,6 +290,8 @@ async def async_unload_entry(hass, entry) -> bool:
             unsub_tracker = hass.data.get(DOMAIN, {}).pop("unsub_tracker", None)
             if unsub_tracker is not None:
                 unsub_tracker()
+            for unsub in hass.data.get(DOMAIN, {}).pop("unsub_extra_trackers", []):
+                unsub()
             if DOMAIN in hass.data and not hass.data[DOMAIN]:
                 hass.data.pop(DOMAIN, None)
             # The summary state is injected with hass.states.async_set (no entity

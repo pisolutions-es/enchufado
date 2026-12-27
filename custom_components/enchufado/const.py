@@ -26,3 +26,4 @@ CURRENT_BILL_STATE = f"{DOMAIN}.current_bill"
 # since the config directory isn't always /config (e.g. venv/source installs).
 ENERGY_FILENAME = "energy_data.csv"
 BILLING_PERIODS_FILENAME = "billing_periods.csv"
+LIVE_PVPC_CACHE_FILENAME = "pvpc_live_cache.json"

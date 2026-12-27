@@ -4,6 +4,7 @@ Statistics handling and data persistence derived from pvpc_energy by yinyang17
 (https://github.com/yinyang17/pvpc_energy), used under MIT licence.
 """
 import datetime
+import json
 import logging
 import os
 from os.path import exists
@@ -45,6 +46,7 @@ from .const import (
     CURRENT_BILL_STATE,
     DOMAIN,
     ENERGY_FILENAME,
+    LIVE_PVPC_CACHE_FILENAME,
 )
 from .datadis import Datadis
 from .ree import REE
@@ -138,6 +140,7 @@ class EnchufadoCoordinator:
         self.user_files_path: str = data_dir_for_entry(hass, entry)
         self.energy_file: str = f"{self.user_files_path}/{ENERGY_FILENAME}"
         self.billing_periods_file: str = f"{self.user_files_path}/{BILLING_PERIODS_FILENAME}"
+        self.live_pvpc_cache_file: str = f"{self.user_files_path}/{LIVE_PVPC_CACHE_FILENAME}"
         # True once enchufado:bill has been published in this process; avoids
         # re-inserting the whole bill history on every import cycle.
         self.bill_stats_published: bool = False
@@ -145,6 +148,11 @@ class EnchufadoCoordinator:
         self.pending_force: bool = False
         self._reauth_started: bool = False
         self._shutdown: bool = False
+        self._listeners: list[Callable[[], None]] = []
+        self.live_prices: dict[int, float] = {}
+        self.latest_consumptions: dict[int, dict[str, Any]] = {}
+        self.latest_prices: dict[int, float] = {}
+        self.latest_bills: list[dict[str, Any]] = []
 
         self.session: aiohttp.ClientSession = (
             session
@@ -184,6 +192,123 @@ class EnchufadoCoordinator:
         self._shutdown = True
         if self.session is not None and not getattr(self.session, "closed", False):
             await self.session.close()
+
+    def add_listener(self, update_callback: Callable[[], None]) -> Callable[[], None]:
+        """Register a listener called whenever coordinator snapshots change."""
+        self._listeners.append(update_callback)
+
+        def _remove() -> None:
+            if update_callback in self._listeners:
+                self._listeners.remove(update_callback)
+
+        return _remove
+
+    def notify_listeners(self) -> None:
+        """Notify all registered entity listeners."""
+        for cb in list(self._listeners):
+            try:
+                cb()
+            except Exception as err:
+                _LOGGER.debug("Enchufado listener callback error: %s", err)
+
+    def load_local_snapshots(self) -> None:
+        """Blocking: load local CSVs and live PVPC cache on startup (0 API calls)."""
+        if not self.user_files_path:
+            return
+        try:
+            consumptions, prices = self._read_energy_file(self.energy_file)
+            if consumptions:
+                self.latest_consumptions = consumptions
+            if prices:
+                self.latest_prices = prices
+        except OSError as err:
+            _LOGGER.debug("Could not preload energy_data.csv: %s", err)
+        try:
+            bills = self.load_billing_periods(self.billing_periods_file)
+            if bills:
+                self.latest_bills = bills
+        except OSError as err:
+            _LOGGER.debug("Could not preload billing_periods.csv: %s", err)
+        self._load_live_pvpc_cache()
+
+    def _load_live_pvpc_cache(self) -> None:
+        """Blocking: restore cached today/tomorrow PVPC prices from disk."""
+        if not self.live_pvpc_cache_file or not exists(self.live_pvpc_cache_file):
+            return
+        try:
+            with open(self.live_pvpc_cache_file, encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict):
+                today = madrid_today()
+                cutoff = madrid_timestamp(today - datetime.timedelta(days=1))
+                self.live_prices = {
+                    int(k): float(v)
+                    for k, v in raw.items()
+                    if int(k) >= cutoff
+                }
+        except (OSError, ValueError, TypeError) as err:
+            _LOGGER.debug("Could not load live PVPC cache: %s", err)
+
+    def _save_live_pvpc_cache(self) -> None:
+        """Blocking: atomically save today/tomorrow PVPC prices to disk."""
+        if not self.user_files_path:
+            return
+        os.makedirs(self.user_files_path, exist_ok=True)
+        tmp = f"{self.live_pvpc_cache_file}.tmp"
+        today = madrid_today()
+        cutoff = madrid_timestamp(today - datetime.timedelta(days=1))
+        pruned = {
+            str(k): v for k, v in self.live_prices.items() if k >= cutoff
+        }
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(pruned, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.live_pvpc_cache_file)
+        except OSError as err:
+            _LOGGER.debug("Could not persist live PVPC cache: %s", err)
+
+    async def async_refresh_live_prices(self, force: bool = False) -> bool:
+        """Fetch today (and tomorrow after 20:15 Madrid) PVPC prices via ESIOS/REE.
+
+        Never touches Datadis. Uses disk cache so restarts burn zero ESIOS calls.
+        """
+        if not self.esios_token or self._shutdown:
+            return False
+        now_local = datetime.datetime.now(MADRID_TZ)
+        today = now_local.date()
+        tomorrow = today + datetime.timedelta(days=1)
+
+        if not self.live_prices:
+            await self.hass.async_add_executor_job(self._load_live_pvpc_cache)
+
+        today_hours = sum(
+            1
+            for ts in self.live_prices
+            if datetime.datetime.fromtimestamp(ts, MADRID_TZ).date() == today
+        )
+        tomorrow_hours = sum(
+            1
+            for ts in self.live_prices
+            if datetime.datetime.fromtimestamp(ts, MADRID_TZ).date() == tomorrow
+        )
+        after_publish = (now_local.hour, now_local.minute) >= (20, 15)
+        need_today = today_hours < 23
+        need_tomorrow = after_publish and tomorrow_hours < 23
+
+        if not force and not need_today and not need_tomorrow:
+            return False
+
+        end_req = tomorrow if (after_publish or force) else today
+        fetched = await self.ree.pvpc(today, end_req)
+        if not fetched:
+            return False
+
+        self.live_prices.update(fetched)
+        await self.hass.async_add_executor_job(self._save_live_pvpc_cache)
+        self.notify_listeners()
+        return True
 
     async def reprocess_energy_data(self) -> None:
         """Rebuild consumption/cost statistics from the locally stored data."""
@@ -374,6 +499,11 @@ class EnchufadoCoordinator:
         # --- Billing simulation via CNMC ---
         billing_periods = await self.get_billing_periods(consumptions)
         await self.calculate_bills(billing_periods, consumptions, force_update)
+
+        self.latest_consumptions = consumptions
+        self.latest_prices = prices
+        self.latest_bills = billing_periods
+        self.notify_listeners()
 
         # --- Repairs UI reflects the upstream health after this cycle ---
         # Tests build coordinators without a config entry; production always
