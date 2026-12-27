@@ -23,7 +23,7 @@ from .repairs import async_clear_repairs
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = [Platform.NUMBER]
+PLATFORMS = [Platform.NUMBER, Platform.SENSOR, Platform.BUTTON]
 
 
 async def async_setup_entry(hass, entry) -> bool:

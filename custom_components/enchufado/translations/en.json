@@ -86,5 +86,49 @@
       "title": "ESIOS-REE is unreachable",
       "description": "PVPC price requests to the ESIOS-REE API are failing. Enchufado will retry on the next cycle; consumption import continues normally."
     }
+  },
+  "entity": {
+    "sensor": {
+      "pvpc_price": {
+        "name": "PVPC price"
+      },
+      "tariff_period": {
+        "name": "Tariff period",
+        "state": {
+          "p1": "Peak (P1)",
+          "p2": "Standard (P2)",
+          "p3": "Off-peak (P3)"
+        }
+      },
+      "pvpc_cheapest_hour": {
+        "name": "PVPC cheapest price"
+      },
+      "current_bill": {
+        "name": "Current bill"
+      },
+      "projected_bill": {
+        "name": "Projected month-end bill"
+      },
+      "monthly_consumption": {
+        "name": "Monthly consumption"
+      },
+      "p3_valley_share": {
+        "name": "Off-peak consumption share"
+      },
+      "last_data_date": {
+        "name": "Last Datadis data"
+      }
+    },
+    "button": {
+      "import_data": {
+        "name": "Import energy data"
+      },
+      "refresh_pvpc": {
+        "name": "Refresh PVPC prices"
+      },
+      "reprocess_data": {
+        "name": "Reprocess statistics"
+      }
+    }
   }
 }

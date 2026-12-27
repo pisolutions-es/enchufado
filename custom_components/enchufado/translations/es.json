@@ -86,5 +86,49 @@
       "title": "ESIOS-REE no responde",
       "description": "Las peticiones de precios PVPC a la API de ESIOS-REE están fallando. Enchufado reintentará en el próximo ciclo; el consumo se sigue importando."
     }
+  },
+  "entity": {
+    "sensor": {
+      "pvpc_price": {
+        "name": "Precio PVPC"
+      },
+      "tariff_period": {
+        "name": "Tramo tarifario",
+        "state": {
+          "p1": "Punta (P1)",
+          "p2": "Llano (P2)",
+          "p3": "Valle (P3)"
+        }
+      },
+      "pvpc_cheapest_hour": {
+        "name": "Precio PVPC más barato"
+      },
+      "current_bill": {
+        "name": "Factura actual"
+      },
+      "projected_bill": {
+        "name": "Proyección factura fin de mes"
+      },
+      "monthly_consumption": {
+        "name": "Consumo mensual"
+      },
+      "p3_valley_share": {
+        "name": "Consumo en valle"
+      },
+      "last_data_date": {
+        "name": "Último dato Datadis"
+      }
+    },
+    "button": {
+      "import_data": {
+        "name": "Importar datos de energía"
+      },
+      "refresh_pvpc": {
+        "name": "Actualizar precios PVPC"
+      },
+      "reprocess_data": {
+        "name": "Reprocesar estadísticas"
+      }
+    }
   }
 }
